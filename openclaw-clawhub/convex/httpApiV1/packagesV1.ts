@@ -1,5 +1,17 @@
+import type {
+  ApiV1PackageCategoriesBatchRequest,
+  ApiV1PackageSecurityResponse,
+  ApiV1PluginOverviewResponse,
+  PackageListItem,
+  PackagePublishMetadata,
+  PackageAppealListStatus,
+  PackageModerationQueueStatus,
+  PackageOfficialMigrationListPhase,
+  PackageReportListStatus,
+  PluginCategorySlug,
+  ServerPackagePublishRequest,
+} from "clawhub-schema";
 import {
-  ApiRoutes,
   ApiV1PackageScanBatchRequestSchema,
   ApiV1PackageScanBatchStatusRequestSchema,
   ApiV1PackageCategoriesBatchRequestSchema,
@@ -15,7 +27,6 @@ import {
   PackageAppealResolveRequestSchema,
   PackageAppealRequestSchema,
   PackageOfficialMigrationUpsertRequestSchema,
-  PACKAGE_CATEGORY_BATCH_LIMIT,
   PackageRepairNameRequestSchema,
   PackageRepairRuntimeIdRequestSchema,
   PackageReportRequestSchema,
@@ -25,24 +36,13 @@ import {
   PackageTransferRequestSchema,
   PackageTrustedPublisherUpsertRequestSchema,
   PublishTokenMintRequestSchema,
-  formatSecurityAuditOverview,
-  aggregateAuditVerdict,
-  normalizeContentType,
-  isTemplateCategorySlug,
-  isPluginCategorySlug,
   parseArk,
-  type ApiV1PackageCategoriesBatchRequest,
-  type ApiV1PackageSecurityResponse,
-  type ApiV1PluginOverviewResponse,
-  type PackageListItem,
-  type PackagePublishMetadata,
-  type PackageAppealListStatus,
-  type PackageModerationQueueStatus,
-  type PackageOfficialMigrationListPhase,
-  type PackageReportListStatus,
-  type PluginCategorySlug,
-  type ServerPackagePublishRequest,
 } from "clawhub-schema";
+import { isTemplateCategorySlug, isPluginCategorySlug } from "clawhub-schema/catalogMetadata";
+import { PACKAGE_CATEGORY_BATCH_LIMIT } from "clawhub-schema/packageLimits";
+import { ApiRoutes } from "clawhub-schema/routes";
+import { formatSecurityAuditOverview, aggregateAuditVerdict } from "clawhub-schema/securityAudit";
+import { normalizeContentType } from "clawhub-schema/textFiles";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
@@ -51,8 +51,9 @@ import { getOptionalActiveAuthUserIdFromAction } from "../lib/access";
 import { getOptionalApiTokenUserId, requireApiTokenUser } from "../lib/apiTokenAuth";
 import {
   PLUGIN_CATALOG_CURSOR_PREFIX,
-  compareCatalogItems,
+  type CatalogSearchEntry,
   compareCatalogItemsForSort,
+  compareCatalogSearchEntries,
   encodePluginCatalogCursor,
   ensureCatalogSourcePage,
   finalizeCatalogSource,
@@ -66,13 +67,16 @@ import {
 import { recordCatalogSearchObservation } from "../lib/catalogSearchObservations";
 import { parseClawPack, sha256Base64, sha256Hex } from "../lib/clawpack";
 import { areDownloadMetricsPaused } from "../lib/downloadMetricsSwitch";
+import { runActionRef, runMutationRef, runQueryRef } from "../lib/functionRefs";
 import {
   fetchGitHubRepositoryIdentity,
+  GitHubActionsOidcJwksUnavailableError,
   verifyGitHubActionsTrustedPublishJwt,
 } from "../lib/githubActionsOidc";
 import { corsHeaders, mergeHeaders } from "../lib/httpHeaders";
 import { applyRateLimit } from "../lib/httpRateLimit";
 import { verifyOpenClawPublishAuthorization } from "../lib/openClawPublishAuthorization";
+import { streamClawPackRelease } from "../lib/packageArchiveHttp";
 import { getPackageReleaseArtifactSha256 } from "../lib/packageArtifacts";
 import {
   assertClawPackPublicationIdentity,
@@ -82,6 +86,11 @@ import {
   settlePackageFileStores,
   storeRequestPackageBlob,
 } from "../lib/packageClawpackPublish";
+import {
+  readPackageDetailForRequest,
+  readPackageVersionForRequest,
+  resolvePackageTags,
+} from "../lib/packageHttpRead";
 import {
   toPackageMetadataResponse,
   toPackageVersionResponse,
@@ -107,7 +116,6 @@ import {
   MAX_CLAWPACK_BYTES,
   MAX_PUBLISH_FILE_BYTES,
 } from "../lib/publishLimits";
-import { isCuratedSearchResult } from "../lib/searchRanking";
 import {
   getPublicSkillVersionAccessBlock,
   getPublicSkillVersionDownloadBlock,
@@ -277,18 +285,6 @@ function packagePublishErrorToResponse(
   const transient = transientConvexErrorResponse(error, headers, options);
   if (transient) return transient;
   return text(formatUserFacingErrorMessage(error, "Publish failed"), 400, headers);
-}
-
-async function runQueryRef<T>(ctx: ActionCtx, ref: unknown, args: unknown): Promise<T> {
-  return (await ctx.runQuery(ref as never, args as never)) as T;
-}
-
-async function runActionRef<T>(ctx: ActionCtx, ref: unknown, args: unknown): Promise<T> {
-  return (await ctx.runAction(ref as never, args as never)) as T;
-}
-
-async function runMutationRef<T>(ctx: ActionCtx, ref: unknown, args: unknown): Promise<T> {
-  return (await ctx.runMutation(ref as never, args as never)) as T;
 }
 
 async function getOptionalViewerUserIdForRequest(ctx: ActionCtx, request: Request) {
@@ -690,87 +686,6 @@ function releaseArtifactUrls(request: Request, packageName: string, release: Rel
   };
 }
 
-async function streamClawPackRelease(
-  ctx: ActionCtx,
-  request: Request,
-  rateHeaders: HeadersInit,
-  pkg: PublicPackageDocLike,
-  release: ReleaseLike,
-  viewerUserId: Id<"users"> | null,
-  statKind: "download" | "install" = "download",
-) {
-  const securityBlock = getReleaseSecurityBlock(release);
-  if (securityBlock) return text(securityBlock.message, securityBlock.status, rateHeaders);
-  if (release.artifactKind !== "npm-pack" || !release.clawpackStorageId) {
-    return text("ClawPack artifact not found", 404, rateHeaders);
-  }
-  const blob = await ctx.storage.get(release.clawpackStorageId);
-  if (!blob) return text("ClawPack artifact not found", 404, rateHeaders);
-  try {
-    const identity = getDownloadIdentity(request, viewerUserId ? String(viewerUserId) : null);
-    const now = Date.now();
-    const metricArgs = identity
-      ? await buildDownloadMetricArgs({
-          target: { kind: "package", id: pkg._id },
-          identity,
-          now,
-        })
-      : null;
-    if (statKind === "install") {
-      await runMutationRef(ctx, internalRefs.packages.recordPackageInstallInternal, {
-        packageId: pkg._id,
-        ...(metricArgs
-          ? {
-              identityKind: metricArgs.identityKind,
-              identityHash: metricArgs.identityHash,
-              dayStart: metricArgs.dayStart,
-              occurredAt: metricArgs.occurredAt,
-            }
-          : {}),
-      });
-    }
-
-    if (metricArgs && !areDownloadMetricsPaused()) {
-      await runMutationRef(
-        ctx,
-        internalRefs.downloadMetrics.recordDownloadMetricInternal,
-        metricArgs,
-      );
-    }
-  } catch {
-    // Best-effort metric path; never fail package downloads.
-  }
-  const headers: Record<string, string> = {
-    "Content-Type": "application/octet-stream",
-    "Content-Disposition": contentDispositionAttachment(
-      release.npmTarballName ?? `${pkg.name.replaceAll("/", "-")}-${release.version}.tgz`,
-    ),
-    "X-ClawHub-Artifact-Type": "npm-pack-tarball",
-  };
-  if (release.clawpackSha256) {
-    headers.ETag = `"sha256:${release.clawpackSha256}"`;
-    headers["X-ClawHub-Artifact-Sha256"] = release.clawpackSha256;
-  }
-  if (release.npmIntegrity) headers["X-ClawHub-Npm-Integrity"] = release.npmIntegrity;
-  if (release.npmShasum) headers["X-ClawHub-Npm-Shasum"] = release.npmShasum;
-  return new Response(blob, {
-    status: 200,
-    headers: mergeHeaders(rateHeaders, headers, corsHeaders()),
-  });
-}
-
-async function resolvePackageTags(
-  ctx: ActionCtx,
-  pkg: Pick<PublicPackageDocLike, "_id" | "name">,
-  viewerUserId?: Id<"users">,
-): Promise<Record<string, string>> {
-  return await runQueryRef(ctx, internalRefs.packages.getTagsForViewerInternal, {
-    name: pkg.name,
-    packageId: pkg._id,
-    viewerUserId,
-  });
-}
-
 type CatalogListItem = PackageListItem & {
   ownerOfficial?: boolean;
 };
@@ -780,12 +695,6 @@ type PluginOverviewItem = CatalogListItem & {
   featuredRank?: number;
   trending?: boolean;
   trendingRank?: number;
-};
-
-type CatalogSearchEntry = {
-  score: number;
-  rankTier?: number;
-  package: CatalogListItem;
 };
 
 const UNIFIED_CATALOG_CURSOR_PREFIX = "pkgcatalog:";
@@ -941,27 +850,6 @@ function decodePluginCatalogCursor(raw: string | null | undefined): PluginCatalo
 
 function normalizePublicPackageSort(sort: (typeof PACKAGE_LIST_SORT_VALUES)[number] | undefined) {
   return sort === "installs" ? "downloads" : sort;
-}
-
-export function compareCatalogSearchEntries(a: CatalogSearchEntry, b: CatalogSearchEntry) {
-  return (
-    Number(
-      isCuratedSearchResult({
-        isOfficial: b.package.isOfficial,
-        featured: typeof b.package.featuredAt === "number",
-      }),
-    ) -
-      Number(
-        isCuratedSearchResult({
-          isOfficial: a.package.isOfficial,
-          featured: typeof a.package.featuredAt === "number",
-        }),
-      ) ||
-    (a.rankTier ?? Number.POSITIVE_INFINITY) - (b.rankTier ?? Number.POSITIVE_INFINITY) ||
-    b.score - a.score ||
-    Number(b.package.isOfficial) - Number(a.package.isOfficial) ||
-    compareCatalogItems(a.package, b.package)
-  );
 }
 
 function toPublicCatalogSearchEntry(entry: CatalogSearchEntry) {
@@ -2473,6 +2361,62 @@ async function derivePackagePublishAuthorizationTransactionKey(args: {
   );
 }
 
+const PUBLISH_TOKEN_REJECTION =
+  "Publish token request could not be verified. Ask a package manager to check the trusted-publisher configuration and the workflow's GitHub Actions OIDC claims.";
+// Fixed text: this response must not carry anything read from the token.
+const PUBLISH_TOKEN_SIGNING_KEYS_UNAVAILABLE =
+  "GitHub Actions OIDC signing keys are temporarily unavailable. The request was not rejected for validation; retrying usually succeeds.";
+const PUBLISH_TOKEN_SIGNING_KEYS_RETRY_AFTER_SECONDS = 2;
+
+const PUBLISH_TOKEN_REJECTION_AUDIT_TEXT_MAX_LENGTH = 1000;
+const UNPAIRED_SURROGATE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+// The rejection audit stores text from an unverified request. Convex rejects a
+// document over 1 MiB and a string with an unpaired surrogate, so unbounded
+// text would fail the write and leave no record of the attempt. Truncate
+// first: a cut can leave half a surrogate pair behind.
+function publishTokenRejectionAuditText(value: string) {
+  const bounded =
+    value.length > PUBLISH_TOKEN_REJECTION_AUDIT_TEXT_MAX_LENGTH
+      ? `${value.slice(0, PUBLISH_TOKEN_REJECTION_AUDIT_TEXT_MAX_LENGTH)}…`
+      : value;
+  return bounded.replace(UNPAIRED_SURROGATE, "\uFFFD");
+}
+
+async function recordPublishTokenRejection(
+  ctx: ActionCtx,
+  ownerUserId: Id<"users">,
+  packageId: Id<"packages">,
+  version: string,
+  trustedPublisher: PackageTrustedPublisherLike,
+  error: unknown,
+) {
+  try {
+    await ctx.runMutation(
+      internalRefs.packages.insertAuditLogInternal as never,
+      {
+        actorUserId: ownerUserId,
+        action: "package.publish_token.mint_rejected",
+        targetType: "package",
+        targetId: String(packageId),
+        metadata: {
+          version: publishTokenRejectionAuditText(version),
+          repository: trustedPublisher.repository,
+          workflowFilename: trustedPublisher.workflowFilename,
+          ...(trustedPublisher.environment ? { environment: trustedPublisher.environment } : {}),
+          decision: "rejected",
+          reason: publishTokenRejectionAuditText(
+            error instanceof Error ? error.message : "Token verification failed",
+          ),
+        },
+      } as never,
+    );
+  } catch (auditError) {
+    if (transientConvexErrorResponse(auditError)) throw auditError;
+  }
+}
+
 export async function mintPublishTokenV1Handler(ctx: ActionCtx, request: Request) {
   const rate = await applyRateLimit(ctx, request, "trustedPublish");
   if (!rate.ok) return rate.response;
@@ -2490,13 +2434,16 @@ export async function mintPublishTokenV1Handler(ctx: ActionCtx, request: Request
       ctx,
       payload.packageName,
     );
-    if (!pkg) return text("Package not found", 404, rate.headers);
-    if (!trustedPublisher) {
-      return text("Trusted publisher config is not set for this package", 403, rate.headers);
+    // Same status and body for a missing package, a hidden package, a missing
+    // trusted publisher, and a failed OIDC check. A matching identity still
+    // mints below, including when the package is private.
+    if (!pkg || !trustedPublisher) {
+      return text(PUBLISH_TOKEN_REJECTION, 400, rate.headers);
     }
 
+    let verified: Awaited<ReturnType<typeof verifyGitHubActionsTrustedPublishJwt>>;
     try {
-      const verified = await verifyGitHubActionsTrustedPublishJwt(payload.githubOidcToken, {
+      verified = await verifyGitHubActionsTrustedPublishJwt(payload.githubOidcToken, {
         repository: trustedPublisher.repository,
         repositoryId: trustedPublisher.repositoryId,
         repositoryOwner: trustedPublisher.repositoryOwner,
@@ -2504,6 +2451,34 @@ export async function mintPublishTokenV1Handler(ctx: ActionCtx, request: Request
         workflowFilename: trustedPublisher.workflowFilename,
         ...(trustedPublisher.environment ? { environment: trustedPublisher.environment } : {}),
       });
+    } catch (error) {
+      // Only the typed signing-key outage is retryable. Every other verifier
+      // error quotes the unverified token (`alg`, `kid`, `aud`, ...), whose
+      // text can imitate a Convex platform message. Classifying those by
+      // message would answer 503 only when the package and its trusted
+      // publisher exist, and would skip the audit record.
+      if (error instanceof GitHubActionsOidcJwksUnavailableError) {
+        console.warn("publish_token_mint_jwks_unavailable", { reason: error.message });
+        return text(
+          PUBLISH_TOKEN_SIGNING_KEYS_UNAVAILABLE,
+          503,
+          mergeHeaders(rate.headers, {
+            "Retry-After": String(PUBLISH_TOKEN_SIGNING_KEYS_RETRY_AFTER_SECONDS),
+          }),
+        );
+      }
+      await recordPublishTokenRejection(
+        ctx,
+        pkg.ownerUserId,
+        pkg._id,
+        payload.version,
+        trustedPublisher,
+        error,
+      );
+      return text(PUBLISH_TOKEN_REJECTION, 400, rate.headers);
+    }
+
+    try {
       const scope = payload.scope ?? "publish";
       if (payload.scope !== undefined && payload.inventoryDigest === undefined) {
         throw new Error("Scoped trusted publishes require an inventory digest");
@@ -2620,22 +2595,13 @@ export async function mintPublishTokenV1Handler(ctx: ActionCtx, request: Request
       );
       return json({ token, expiresAt }, 200, rate.headers);
     } catch (error) {
-      await ctx.runMutation(
-        internalRefs.packages.insertAuditLogInternal as never,
-        {
-          actorUserId: pkg.ownerUserId,
-          action: "package.publish_token.mint_rejected",
-          targetType: "package",
-          targetId: String(pkg._id),
-          metadata: {
-            version: payload.version,
-            repository: trustedPublisher.repository,
-            workflowFilename: trustedPublisher.workflowFilename,
-            ...(trustedPublisher.environment ? { environment: trustedPublisher.environment } : {}),
-            decision: "rejected",
-            reason: error instanceof Error ? error.message : "Token verification failed",
-          },
-        } as never,
+      await recordPublishTokenRejection(
+        ctx,
+        pkg.ownerUserId,
+        pkg._id,
+        payload.version,
+        trustedPublisher,
+        error,
       );
       throw error;
     }
@@ -4081,14 +4047,12 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
   const ownerHandle = getOwnerHandleParam(request);
   const isExactVersionRequest =
     packageSegments[0] === "versions" && packageSegments[1] && packageSegments.length === 2;
-  const detail = (await runQueryRef(ctx, internalRefs.packages.getByNameForViewerInternal, {
-    name: normalizedPackageName,
-    viewerUserId: viewerUserId ?? undefined,
-  })) as {
-    package: PublicPackageDocLike | null;
-    latestRelease: ReleaseLike | null;
-    owner: PublicPublisher | null;
-  } | null;
+  const detail = await readPackageDetailForRequest(
+    ctx,
+    request,
+    normalizedPackageName,
+    viewerUserId ?? undefined,
+  );
   const skillDetail = detail?.package
     ? null
     : await getSkillDetailForRequest(ctx, normalizedPackageName, ownerHandle);
@@ -4215,15 +4179,13 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
     packageSegments[2] === "artifact"
   ) {
     if (skillDetail?.skill) return text("Artifact not found", 404, rate.headers);
-    const result = (await runQueryRef(
+    const result = await readPackageVersionForRequest(
       ctx,
-      internalRefs.packages.getVersionByNameForViewerInternal,
-      {
-        name: packageName,
-        version: packageSegments[1],
-        viewerUserId: viewerUserId ?? undefined,
-      },
-    )) as { package: PublicPackageDocLike; version: ReleaseLike } | null;
+      request,
+      packageName,
+      packageSegments[1],
+      viewerUserId ?? undefined,
+    );
     const release = result?.version ?? null;
     if (!release) return text("Version not found", 404, rate.headers);
     if (packageSegments[3] === "download") {
@@ -4309,15 +4271,13 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
         rate.headers,
       );
     }
-    const result = (await runQueryRef(
+    const result = await readPackageVersionForRequest(
       ctx,
-      internalRefs.packages.getVersionByNameForViewerInternal,
-      {
-        name: packageName,
-        version: packageSegments[1],
-        viewerUserId: viewerUserId ?? undefined,
-      },
-    )) as { package: PublicPackageDocLike; version: ReleaseLike } | null;
+      request,
+      packageName,
+      packageSegments[1],
+      viewerUserId ?? undefined,
+    );
     if (!result) return text("Version not found", 404, rate.headers);
     return json(
       {
@@ -4498,18 +4458,26 @@ async function listNpmPackReleases(
   const releases: ReleaseLike[] = [];
   let cursor: string | null = null;
   let done = false;
-  let pages = 0;
-  while (!done && pages < 20) {
-    pages += 1;
+  // Full plugin releases include manifests, files, and scan reports. A 100-row
+  // page can exhaust the query CPU budget even below the read-byte limit. Keep
+  // the existing 2,000-version bound, not a page bound that truncates small pages.
+  let remainingVersions = 2_000;
+  while (!done && remainingVersions > 0) {
     const result: NpmPackReleasePage = await runQueryRef(
       ctx,
       internalRefs.packages.listVersionsForViewerInternal,
       {
         name: packageName,
         viewerUserId: viewerUserId ?? undefined,
-        paginationOpts: { cursor, numItems: 100 },
+        paginationOpts: {
+          cursor,
+          numItems: Math.min(5, remainingVersions),
+          maximumBytesRead: 512 * 1024,
+        },
       },
     );
+    // Filtered native pages may be empty; charge those too to bound the loop.
+    remainingVersions -= Math.max(result.page.length, 1);
     releases.push(
       ...result.page.filter(
         (release: ReleaseLike) =>

@@ -1,12 +1,13 @@
 import { sha256Hex } from "./hash";
 import { buildSkillPublishAttemptIdempotencyKey } from "./skillPublishAttemptKey";
 export { buildSkillPublishAttemptIdempotencyKey } from "./skillPublishAttemptKey";
+import type { PublishSource } from "clawhub-schema";
 import {
   normalizeCatalogTopics,
-  normalizeContentType,
   normalizeSkillCategories,
   resolveSkillCategories,
-} from "clawhub-schema";
+} from "clawhub-schema/catalogMetadata";
+import { normalizeContentType } from "clawhub-schema/textFiles";
 import { decodeUtf8Text } from "clawhub-schema/textFiles";
 import { ConvexError } from "convex/values";
 import semver from "semver";
@@ -45,16 +46,15 @@ import {
   type QualityAssessment,
   toStructuralFingerprint,
 } from "./skillQuality";
+import { hashSkillFiles } from "./skills/fileHash";
+import { getFrontmatterValue } from "./skills/frontmatterValue";
 import {
   buildEmbeddingText,
   getFrontmatterMetadata,
-  getFrontmatterValue,
-  hashSkillFiles,
   isMacJunkPath,
-  parseClawdisMetadata,
   parseFrontmatter,
   sanitizePath,
-} from "./skills";
+} from "./skills/skillMarkdown";
 import { assertValidSkillSlug, normalizeSkillSlug } from "./skillSlugValidator";
 import { generateSkillSummary } from "./skillSummary";
 import { normalizeSkillTags } from "./skillTags";
@@ -124,15 +124,7 @@ export type PublishVersionArgs = {
   topics?: string[];
   summary?: string;
   forkOf?: { slug: string; ownerHandle?: string; version?: string };
-  source?: {
-    kind: "github";
-    url: string;
-    repo: string;
-    ref: string;
-    commit: string;
-    path: string;
-    importedAt: number;
-  };
+  source?: PublishSource;
   files: Array<{
     path: string;
     size: number;
@@ -265,6 +257,9 @@ export async function publishVersionForUser(
 
   const readmeText = await fetchText(ctx, readmeFile.storageId);
   const frontmatter = parseFrontmatter(readmeText);
+  // Only publication validates declared metadata with the schema library; loading it here
+  // keeps skill reads in modules that import this file from evaluating it.
+  const { parseClawdisMetadata } = await import("./skills");
   const clawdis = parseClawdisMetadata(frontmatter);
   const owner = (await ctx.runQuery(internal.users.getByIdInternal, {
     userId,

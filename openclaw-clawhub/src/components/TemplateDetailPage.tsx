@@ -1,12 +1,30 @@
-import type { TemplateManifest } from "clawhub-schema";
+import {
+  templateDependencyInventory,
+  type TemplateDependencyInventory,
+  type TemplateManifest,
+} from "clawhub-schema";
 import { TEMPLATE_CATEGORY_DEFINITIONS } from "clawhub-schema/catalogMetadata";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { fetchPackageFile, type PackageDetailResponse } from "../lib/packageApi";
-import { parseTemplateDocument } from "../lib/templateDetail";
-import { isTemplateReadyToAdd, templateSecurityStatusMessage } from "../lib/templateRoutes";
-import { auditVerdictMeterLevel, DetailSecuritySummaryLabel } from "./DetailSecuritySummary";
+import {
+  fetchPackageFile,
+  getPackageArtifactDownloadPath,
+  getPackageDownloadPath,
+  type PackageDetailResponse,
+} from "../lib/packageApi";
+import {
+  parseTemplateDocument,
+  templateWorkspaceContents,
+  type TemplateWorkspaceContents,
+  type TemplateWorkspaceEntry,
+} from "../lib/templateDetail";
+import {
+  buildTemplateInstallRef,
+  buildTemplateSecurityAuditHref,
+  isTemplateReadyToAdd,
+} from "../lib/templateRoutes";
+import { useMediaQuery } from "../lib/useMediaQuery";
+import { DetailSecuritySummary, DetailSecuritySummaryLabel } from "./DetailSecuritySummary";
 import { MarkdownPreview } from "./MarkdownPreview";
-import { aggregateAuditVerdict } from "./securityAuditModel";
 import { SidebarMetadata } from "./SidebarMetadata";
 import { formatOpenClawPrompt } from "./skillDetailUtils";
 import { InstallCommandCard } from "./SkillInstallSurface";
@@ -30,30 +48,66 @@ export function TemplateDetailPage({
   llmAnalysis?: LlmAnalysis | null;
 }) {
   const pkg = detail.package!;
+  const isMobileDetailLayout = useMediaQuery("(max-width: 900px)");
   const { markdown, manifest } = useMemo(() => parseTemplateDocument(contents), [contents]);
   const [activeTab, setActiveTab] = useState<TemplateTab>("CLAW.md");
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const id = useId();
   const summary = pkg.templateManifestSummary;
+  const inventory =
+    pkg.templateInventory ?? (manifest ? templateDependencyInventory(manifest) : null);
+  const workspaceContents = useMemo(
+    () => (manifest ? templateWorkspaceContents(manifest) : null),
+    [manifest],
+  );
   const categories = (pkg.categories ?? manifest?.categories ?? []).map(
     (slug) =>
       TEMPLATE_CATEGORY_DEFINITIONS.find((category) => category.slug === slug)?.label ?? slug,
   );
   const description = pkg.summary ?? summary?.agent.description ?? manifest?.agent.description;
   const scanStatus = pkg.scanStatus ?? "pending";
-  const ready = isTemplateReadyToAdd(scanStatus) && Boolean(pkg.latestVersion);
-  const installCommand = "openclaw templates add " + pkg.name;
-  // Package scanStatus still gates installation; an audit verdict needs release evidence.
-  const auditVerdict = llmAnalysis ? aggregateAuditVerdict({ llmAnalysis }) : "unavailable";
-  const securityLabel =
-    (
-      { benign: "Clean", clean: "Clean", review: "Review", malicious: "Malicious" } as Record<
-        string,
-        string
-      >
-    )[auditVerdict] ?? "Unavailable";
-  const auditDescription =
-    llmAnalysis?.summary || "No completed security audit is available for this release.";
+  // Historical summaries retain profile counts even when CLAW.md alone still parses.
+  const retiredProfile = (summary?.profiles?.count ?? 0) > 0;
+  const supportedManifest = Boolean(manifest) && !retiredProfile;
+  const ready = supportedManifest && isTemplateReadyToAdd(scanStatus) && Boolean(pkg.latestVersion);
+  const manifestWarning =
+    !supportedManifest && pkg.latestVersion
+      ? retiredProfile
+        ? "This release includes retired Template profiles and cannot be added."
+        : contents === null
+          ? "The CLAW.md manifest could not be loaded, so this release cannot be added. Reload this page to try again."
+          : "This release has an unsupported or invalid CLAW.md manifest and cannot be added."
+      : null;
+  const archivePath = pkg.latestVersion
+    ? pkg.artifact?.kind === "npm-pack"
+      ? getPackageArtifactDownloadPath(pkg.name, pkg.latestVersion)
+      : getPackageDownloadPath(pkg.name, pkg.latestVersion)
+    : null;
+  const installRef = buildTemplateInstallRef(pkg.name, detail.owner?.handle ?? fallbackOwner);
+
+  const installSurface = (
+    <section className="template-detail-install" aria-label="Install Template">
+      <InstallCommandCard
+        cliCommand={"openclaw templates add " + installRef}
+        prompt={formatOpenClawPrompt(installRef, "template")}
+        cliCopyAriaLabel="Copy template install command"
+        copyEnabled={ready}
+        desktopInstall={ready ? { family: "templates", name: installRef } : undefined}
+      />
+      {manifestWarning ? (
+        <p className="template-detail-install-warning" role="status">
+          {manifestWarning} Ask the publisher to migrate or repair CLAW.md and publish a new
+          version. <a href="/docs/templates">Template migration guide</a>.
+          {archivePath ? (
+            <>
+              {" "}
+              <a href={archivePath}>Download release archive</a>.
+            </>
+          ) : null}
+        </p>
+      ) : null}
+    </section>
+  );
 
   return (
     <main className="template-detail-page">
@@ -63,7 +117,9 @@ export function TemplateDetailPage({
             <p className="template-detail-category">{categories.join(" · ")}</p>
           ) : null}
           <h1>{summary?.agent.name || manifest?.agent.name || pkg.displayName}</h1>
-          {description ? <p className="template-detail-description">{description}</p> : null}
+          {description ? (
+            <TemplateDescription key={pkg.name + description} description={description} />
+          ) : null}
           <div className="template-detail-publisher skill-hero-creator">
             <UserBadge
               user={detail.owner}
@@ -78,26 +134,7 @@ export function TemplateDetailPage({
         </header>
         <div className="template-detail-layout">
           <div className="template-detail-main">
-            <section className="template-detail-install" aria-label="Install Template">
-              <InstallCommandCard
-                cliCommand={installCommand}
-                prompt={formatOpenClawPrompt(pkg.name, "template")}
-                cliCopyAriaLabel="Copy template install command"
-                copyEnabled={ready}
-              />
-              {!ready ? (
-                <p
-                  className="template-detail-install-warning"
-                  role={
-                    scanStatus === "suspicious" || scanStatus === "malicious" ? "alert" : "status"
-                  }
-                >
-                  {isTemplateReadyToAdd(scanStatus)
-                    ? "This Template has no current release available to add."
-                    : templateSecurityStatusMessage(scanStatus)}
-                </p>
-              ) : null}
-            </section>
+            {isMobileDetailLayout ? installSurface : null}
             <section className="template-detail-contents" aria-label="Template contents">
               <div className="template-detail-tabs" role="tablist" aria-label="Template contents">
                 {tabs.map((tab, index) => (
@@ -142,27 +179,46 @@ export function TemplateDetailPage({
                 >
                   {activeTab === tab ? (
                     tab === "CLAW.md" ? (
-                      markdown ? (
-                        <MarkdownPreview className="template-detail-markdown">
-                          {markdown}
-                        </MarkdownPreview>
-                      ) : (
-                        <ContentMessage>
-                          Template instructions are unavailable for this release.
-                        </ContentMessage>
-                      )
-                    ) : !manifest ? (
+                      <>
+                        {markdown ? (
+                          <MarkdownPreview className="template-detail-markdown">
+                            {markdown}
+                          </MarkdownPreview>
+                        ) : (
+                          <ContentMessage>
+                            Template instructions are unavailable for this release.
+                          </ContentMessage>
+                        )}
+                        {!supportedManifest && contents !== null ? (
+                          <details className="template-detail-original">
+                            <summary>View original CLAW.md</summary>
+                            <pre>
+                              <code>{contents}</code>
+                            </pre>
+                          </details>
+                        ) : null}
+                      </>
+                    ) : !supportedManifest || !manifest ? (
                       <ContentMessage>
-                        The manifest is unavailable for this release. Its contents could not be
-                        read.
+                        The manifest is unavailable in the current Template format. See the original
+                        CLAW.md and migration guidance before asking the publisher for a new
+                        version.
                       </ContentMessage>
                     ) : tab === "Skills" || tab === "Plugins" ? (
                       <TemplatePackages
-                        manifest={manifest}
+                        inventory={inventory ?? []}
                         kind={tab === "Skills" ? "skill" : "plugin"}
+                        workspace={
+                          (tab === "Skills"
+                            ? workspaceContents?.skills
+                            : workspaceContents?.plugins) ?? []
+                        }
                       />
                     ) : tab === "Automations" ? (
-                      <TemplateAutomations manifest={manifest} />
+                      <TemplateAutomations
+                        manifest={manifest}
+                        heartbeat={workspaceContents?.heartbeat ?? null}
+                      />
                     ) : (
                       <TemplateWorkspace manifest={manifest} pkg={pkg} markdown={markdown} />
                     )
@@ -172,6 +228,7 @@ export function TemplateDetailPage({
             </section>
           </div>
           <aside className="template-detail-metadata" aria-label="Template metadata">
+            {!isMobileDetailLayout ? installSurface : null}
             <SidebarMetadata
               ariaLabel="Template metadata"
               density="compact"
@@ -180,21 +237,19 @@ export function TemplateDetailPage({
                   key: "security",
                   label: <DetailSecuritySummaryLabel />,
                   value: (
-                    <div data-audit-verdict={auditVerdict} title={auditDescription}>
-                      <div className="template-detail-security-value">
-                        <span>{securityLabel}</span>
-                        <div
-                          className="security-audit-meter"
-                          data-level={auditVerdictMeterLevel(auditVerdict)}
-                          aria-hidden="true"
-                        >
-                          <span />
-                          <span />
-                          <span />
-                        </div>
-                      </div>
-                      <span className="sr-only">{auditDescription}</span>
-                    </div>
+                    <DetailSecuritySummary
+                      auditHref={buildTemplateSecurityAuditHref(
+                        pkg.name,
+                        detail.owner?.handle ?? fallbackOwner,
+                        pkg.latestVersion,
+                      )!}
+                      llmAnalysis={llmAnalysis}
+                      githubScanStatus="Unavailable"
+                      description={
+                        llmAnalysis?.summary ||
+                        "No completed security audit is available for this release."
+                      }
+                    />
                   ),
                 },
                 {
@@ -227,51 +282,128 @@ export function TemplateDetailPage({
   );
 }
 
+function TemplateDescription({ description }: { description: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  const ref = useRef<HTMLParagraphElement>(null);
+  const id = useId();
+
+  useEffect(() => {
+    const element = ref.current;
+    if (!element) return undefined;
+    let disposed = false;
+    const measure = () => {
+      if (disposed) return;
+      // Measure the full text even while clamped; character counts miss narrow viewports.
+      const lineHeight = Number.parseFloat(getComputedStyle(element).lineHeight);
+      setOverflows(element.scrollHeight > Math.ceil(lineHeight * 2));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    void document.fonts?.ready.then(measure);
+    return () => {
+      disposed = true;
+      observer.disconnect();
+    };
+  }, []);
+
+  return (
+    <div className="template-detail-description-block">
+      <p id={id} ref={ref} className="template-detail-description" data-expanded={expanded}>
+        {description}
+      </p>
+      {overflows ? (
+        <button
+          type="button"
+          className="template-detail-description-toggle"
+          aria-expanded={expanded}
+          aria-controls={id}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          {expanded ? "Show less" : "Read more"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 function ContentMessage({ children }: { children: React.ReactNode }) {
   return <p className="template-detail-content-message">{children}</p>;
 }
 
 function TemplatePackages({
-  manifest,
+  inventory,
   kind,
+  workspace,
 }: {
-  manifest: TemplateManifest;
+  inventory: TemplateDependencyInventory;
   kind: "skill" | "plugin";
+  workspace: TemplateWorkspaceEntry[];
 }) {
-  const packages = manifest.packages?.filter((entry) => entry.kind === kind) ?? [];
-  if (!packages.length)
+  const packages = inventory.filter((entry) => entry.kind === kind);
+  const total = packages.length + workspace.length;
+  if (!total)
     return (
       <ContentMessage>
         No {kind === "skill" ? "skills" : "plugins"} are included in this Template.
       </ContentMessage>
     );
   return (
-    <ul
-      className="template-detail-entry-list"
-      aria-label={kind === "skill" ? "Included skills" : "Included plugins"}
-    >
-      {packages.map((entry) => (
-        <li key={entry.ref}>
-          <strong>{entry.ref}</strong>
-          <span className="template-detail-entry-meta">
-            Version {entry.version} · {entry.source}
-          </span>
-        </li>
-      ))}
-    </ul>
+    <>
+      <p className="template-detail-entry-meta">
+        {total} included {total === 1 ? kind : kind + "s"}
+      </p>
+      <ul
+        className="template-detail-entry-list"
+        aria-label={kind === "skill" ? "Included skills" : "Included plugins"}
+      >
+        {packages.map((entry) =>
+          entry.source === "bundled" ? (
+            <li key={entry.path}>
+              <strong>{entry.name || entry.path}</strong>
+              <span className="template-detail-entry-meta">
+                Bundled · <code>{entry.path}</code>
+              </span>
+            </li>
+          ) : (
+            <li key={entry.ref}>
+              <strong>{entry.ref}</strong>
+              <span className="template-detail-entry-meta">Version {entry.version} · ClawHub</span>
+            </li>
+          ),
+        )}
+        {/* Installed through workspace.files rather than declared as a dependency. */}
+        {workspace.map((entry) => (
+          <li key={"workspace:" + entry.path}>
+            <strong>{entry.name}</strong>
+            <span className="template-detail-entry-meta">
+              Workspace file · <code>{entry.path}</code>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }
 
-function TemplateAutomations({ manifest }: { manifest: TemplateManifest }) {
-  if (!manifest.cronJobs?.length)
+function TemplateAutomations({
+  manifest,
+  heartbeat,
+}: {
+  manifest: TemplateManifest;
+  heartbeat: TemplateWorkspaceContents["heartbeat"];
+}) {
+  if (!manifest.automations?.length && !heartbeat)
     return <ContentMessage>No automations are included in this Template.</ContentMessage>;
   return (
     <ul className="template-detail-entry-list" aria-label="Included automations">
-      {manifest.cronJobs.map((job) => (
+      {(manifest.automations ?? []).map((job) => (
         <li key={job.id}>
           <strong>{job.name || job.id}</strong>
           <span className="template-detail-entry-meta">
-            <code>{job.schedule.cron}</code> · {job.schedule.timezone} · {job.session} session
+            {job.enabled === false ? "Paused" : "Enabled"} · <code>{job.schedule.cron}</code> ·{" "}
+            {job.schedule.timezone} · {job.session} session
           </span>
           <p className="template-detail-job-message">{job.message}</p>
           {job.delivery ? (
@@ -282,6 +414,18 @@ function TemplateAutomations({ manifest }: { manifest: TemplateManifest }) {
           ) : null}
         </li>
       ))}
+      {heartbeat ? (
+        <li>
+          <strong>Heartbeat checklist</strong>
+          <span className="template-detail-entry-meta">
+            Workspace file · <code>{heartbeat.path}</code>
+            {heartbeat.every ? " · Every " + heartbeat.every : ""}
+          </span>
+          <p className="template-detail-job-message">
+            OpenClaw converts this checklist into interval automations when the Template is added.
+          </p>
+        </li>
+      ) : null}
     </ul>
   );
 }

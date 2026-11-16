@@ -1,4 +1,4 @@
-import { ConvexError, v } from "convex/values";
+import { ConvexError, type Infer, v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
@@ -8,6 +8,7 @@ import { assertAdmin, assertModerator, requireUser } from "./lib/access";
 import { reusableAigAnalysis } from "./lib/aigAnalysis";
 import { endorAnalysisValidator, type EndorAnalysis } from "./lib/endorAnalysis";
 import { storedFileValidator } from "./lib/fileValidators";
+import { runMutationRef, runQueryRef } from "./lib/functionRefs";
 import { Events, logEvent } from "./lib/observabilityEvents";
 import { normalizePackageName } from "./lib/packageRegistry";
 import { resolvePackageReleaseFamily } from "./lib/packageReleaseFamily";
@@ -44,8 +45,6 @@ import {
 import {
   capSkillSpectorInspectionCaveats,
   normalizeSkillSpectorReviewContext,
-  type SkillSpectorInspectionCaveats,
-  type SkillSpectorReviewContext,
 } from "./lib/skillSpectorEvidence";
 import { getSkillsShFixtureEnvironmentPolicy } from "./lib/skillsShCatalogEnvironment";
 import {
@@ -119,35 +118,9 @@ type ExistingLlmAnalysis = {
   verdict?: string;
 };
 
-type SkillSpectorIssueForStorage = SkillSpectorReviewContext & {
-  issueId: string;
-  category?: string;
-  pattern?: string;
-  severity: string;
-  confidence?: number;
-  file?: string;
-  startLine?: number;
-  endLine?: number;
-  explanation: string;
-  remediation?: string;
-  finding?: string;
-  codeSnippet?: string;
-};
+type SkillSpectorIssueForStorage = SkillSpectorAnalysisForStorage["issues"][number];
 
-type SkillSpectorAnalysisForStorage = {
-  inspectionCaveats?: SkillSpectorInspectionCaveats;
-  status: string;
-  inspectionStatus?: "completed" | "partial";
-  score?: number;
-  severity?: string;
-  recommendation?: string;
-  issueCount: number;
-  issues: SkillSpectorIssueForStorage[];
-  scannerVersion?: string;
-  summary?: string;
-  error?: string;
-  checkedAt: number;
-};
+type SkillSpectorAnalysisForStorage = Infer<typeof skillSpectorAnalysisValidator>;
 
 async function resolveSkillForRescan(
   ctx: Pick<QueryCtx | MutationCtx, "db">,
@@ -308,22 +281,6 @@ const internalRefs = internal as unknown as {
     enqueueForVersionInternal: unknown;
   };
 };
-
-async function runQueryRef<T>(
-  ctx: { runQuery: (ref: never, args: never) => Promise<unknown> },
-  ref: unknown,
-  args: unknown,
-): Promise<T> {
-  return (await ctx.runQuery(ref as never, args as never)) as T;
-}
-
-async function runMutationRef<T>(
-  ctx: { runMutation: (ref: never, args: never) => Promise<unknown> },
-  ref: unknown,
-  args: unknown,
-): Promise<T> {
-  return (await ctx.runMutation(ref as never, args as never)) as T;
-}
 
 function assertWorkerToken(token: string) {
   const expected = process.env.SECURITY_SCAN_WORKER_TOKEN;

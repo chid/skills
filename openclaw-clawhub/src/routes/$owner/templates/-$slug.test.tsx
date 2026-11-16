@@ -11,7 +11,10 @@ const mocks = vi.hoisted(() => ({
   fetchPackageVersion: vi.fn(),
 }));
 
-vi.mock("../../../lib/packageApi", () => mocks);
+vi.mock("../../../lib/packageApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../lib/packageApi")>()),
+  ...mocks,
+}));
 // Exercise the real sanitized Markdown renderer without asynchronous syntax-engine setup.
 vi.mock("../../../components/MarkdownPreview", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../components/MarkdownPreview")>();
@@ -123,6 +126,17 @@ describe("publisher Template detail route loader", () => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+beforeEach(() => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
 });
 
 describe("publisher Template route invariants", () => {
@@ -223,14 +237,13 @@ const manifest = {
     bootstrapFiles: { "AGENTS.md": { source: "workspace/AGENTS.md" } },
     files: [{ path: "notes/checklist.txt", source: "workspace/checklist.txt" }],
   },
-  packages: [
-    { kind: "skill", source: "clawhub", ref: "@maker/release-search", version: "1.2.3" },
-    { kind: "plugin", source: "clawhub", ref: "@maker/release-alerts", version: "2.0.0" },
-  ],
-  cronJobs: [
+  skills: [{ ref: "@maker/release-search", version: "1.2.3" }],
+  plugins: [{ ref: "@maker/release-alerts", version: "2.0.0" }],
+  automations: [
     {
       id: "weekday-brief",
       name: "Weekday release brief",
+      enabled: false,
       schedule: { cron: "0 9 * * 1-5", timezone: "America/Los_Angeles" },
       session: "isolated",
       message: "Summarize the approved release sources.",
@@ -243,18 +256,45 @@ const templateContents =
   JSON.stringify(manifest) +
   "\n---\n# Release instructions\n\nRead the actual release notes.";
 
+// Computed style declarations are read-only, and jsdom 31 enforces that, so
+// layer the line-height override over the real declaration instead of assigning.
+function mockComputedLineHeight(lineHeight: string) {
+  const getStyle = window.getComputedStyle.bind(window);
+  vi.spyOn(window, "getComputedStyle").mockImplementation((...args) => {
+    const style = getStyle(...args);
+    return new Proxy(style, {
+      get(target, property) {
+        if (property === "lineHeight") return lineHeight;
+        const value: unknown = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  });
+}
+
 function renderTemplate(
   options: {
     status?: NonNullable<PackageDetailResponse["package"]>["scanStatus"];
     contents?: string | null;
     version?: string | null;
     llmAnalysis?: LlmAnalysis | null;
+    manifestSummary?: NonNullable<PackageDetailResponse["package"]>["templateManifestSummary"];
+    name?: string;
   } = {},
 ) {
   const detail = packageDetail();
-  detail.package!.scanStatus = options.status ?? "clean";
+  if (options.name) detail.package!.name = options.name;
+  detail.package!.scanStatus = "status" in options ? options.status : "clean";
   detail.package!.updatedAt = Date.UTC(2026, 10, 5);
   if ("version" in options) detail.package!.latestVersion = options.version;
+  if ("manifestSummary" in options)
+    detail.package!.templateManifestSummary = options.manifestSummary;
+  detail.package!.artifact = {
+    kind: "npm-pack",
+    sha256: "a".repeat(64),
+    size: 608,
+    format: "tgz",
+  };
   return render(
     <TemplateDetailPage
       detail={detail}
@@ -272,6 +312,93 @@ describe("Template detail composition and interactions", () => {
     mocks.fetchPackageFile.mockResolvedValue("# Workspace instructions\n\nActual file contents.");
   });
 
+  it("uses one mobile command fallback without duplicating the rail card", () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    try {
+      renderTemplate();
+      const card = screen.getByRole("article", { name: "Install" });
+      expect(card.closest(".template-detail-main")).not.toBeNull();
+      expect(document.querySelectorAll(".skill-install-command-card")).toHaveLength(1);
+      expect(screen.getByRole("button", { name: "Copy template install command" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Desktop" }));
+      expect(
+        screen.getByRole("link", { name: "Install in OpenClaw" }).closest(".template-detail-main"),
+      ).not.toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("offers the exact Template package identity and one desktop rail command card", () => {
+    renderTemplate();
+    fireEvent.click(screen.getByRole("button", { name: "Desktop" }));
+    const link = screen.getByRole("link", { name: "Install in OpenClaw" });
+    expect(link.getAttribute("href")).toBe(
+      "openclaw://templates/install?name=%40maker%2Frelease-brief",
+    );
+    expect(link.closest(".template-detail-metadata")).not.toBeNull();
+    expect(link.querySelector("svg")).toBeNull();
+    const card = screen.getByRole("article", { name: "Install" });
+    expect(card.closest(".template-detail-metadata")).not.toBeNull();
+    expect(document.querySelectorAll(".skill-install-command-card")).toHaveLength(1);
+  });
+
+  it("clamps overflowing descriptions and links the expand/collapse button to the full text", () => {
+    mockComputedLineHeight("20px");
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(100);
+    renderTemplate();
+    const button = screen.getByRole("button", { name: "Read more" });
+    const description = document.getElementById(button.getAttribute("aria-controls")!);
+    expect(description?.textContent).toBe("Summarizes releases for a new user.");
+    expect(description?.getAttribute("data-expanded")).toBe("false");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(button);
+    expect(description?.getAttribute("data-expanded")).toBe("true");
+    expect(screen.getByRole("button", { name: "Show less" }).getAttribute("aria-expanded")).toBe(
+      "true",
+    );
+    fireEvent.click(button);
+    expect(description?.getAttribute("data-expanded")).toBe("false");
+  });
+
+  it("does not show an expand button when the description fits within two lines", () => {
+    mockComputedLineHeight("20px");
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(40);
+    renderTemplate();
+    expect(screen.queryByRole("button", { name: "Read more" })).toBeNull();
+  });
+
+  it("rechecks description overflow on resize and disconnects on unmount", () => {
+    let resize = () => {};
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          resize = callback;
+        }
+        observe() {}
+        disconnect = disconnect;
+      },
+    );
+    mockComputedLineHeight("20px");
+    const height = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(40);
+    const view = renderTemplate();
+    expect(screen.queryByRole("button", { name: "Read more" })).toBeNull();
+    height.mockReturnValue(60);
+    act(() => resize());
+    expect(screen.getByRole("button", { name: "Read more" })).toBeTruthy();
+    height.mockReturnValue(40);
+    act(() => resize());
+    expect(screen.queryByRole("button", { name: "Read more" })).toBeNull();
+    view.unmount();
+    expect(disconnect).toHaveBeenCalled();
+  });
+
   it("shows Unavailable and neutral bars when a clean package has no release audit evidence", () => {
     renderTemplate();
     const metadata = screen.getByRole("complementary", { name: "Template metadata" });
@@ -281,11 +408,11 @@ describe("Template detail composition and interactions", () => {
   });
 
   it.each([
-    ["benign", "Clean", "3"],
+    ["benign", "Pass", "3"],
     ["suspicious", "Review", "2"],
     ["malicious", "Malicious", "1"],
-    ["pending", "Unavailable", "0"],
-    ["error", "Unavailable", "0"],
+    ["pending", "Pending", "0"],
+    ["error", "Error", "0"],
   ])(
     "uses actual release evidence for %s instead of the package's clean flag",
     (verdict, label, level) => {
@@ -311,22 +438,146 @@ describe("Template detail composition and interactions", () => {
     expect(screen.getByText("Unavailable")).toBeTruthy();
     expect(screen.getByText("Nov 5, 2026")).toBeTruthy();
     expect(screen.getByText("v0.1.0")).toBeTruthy();
+    expect(screen.queryByText("Declared contents")).toBeNull();
+    expect(screen.queryByText(/SHA-256/)).toBeNull();
+    expect(screen.getByRole("link", { name: "View Security Audit" }).getAttribute("href")).toBe(
+      "/maker/templates/release-brief/security-audit?version=0.1.0",
+    );
   });
 
   it("renders actual pinned package dependencies and automation configuration", () => {
     renderTemplate();
     fireEvent.click(screen.getByRole("tab", { name: "Skills" }));
     expect(screen.getByText("@maker/release-search")).toBeTruthy();
-    expect(screen.getByText("Version 1.2.3 · clawhub")).toBeTruthy();
+    expect(screen.getByText("Version 1.2.3 · ClawHub")).toBeTruthy();
+    expect(screen.getByText("1 included skill")).toBeTruthy();
     expect(screen.queryByText("@maker/release-alerts")).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "Plugins" }));
     expect(screen.getByText("@maker/release-alerts")).toBeTruthy();
-    expect(screen.getByText("Version 2.0.0 · clawhub")).toBeTruthy();
+    expect(screen.getByText("Version 2.0.0 · ClawHub")).toBeTruthy();
+    expect(screen.getByText("1 included plugin")).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "Automations" }));
     expect(screen.getByText("Weekday release brief")).toBeTruthy();
     expect(screen.getByText("0 9 * * 1-5")).toBeTruthy();
     expect(screen.getByText(/America\/Los_Angeles/)).toBeTruthy();
+    expect(screen.getByText(/Paused/)).toBeTruthy();
     expect(screen.getByText("Summarize the approved release sources.")).toBeTruthy();
+  });
+
+  it("shows bundled metadata names and paths without fabricated registry versions", () => {
+    const detail = packageDetail();
+    detail.package!.templateInventory = [
+      { kind: "skill", source: "bundled", path: "skills/research", name: "Bundled Research" },
+      { kind: "plugin", source: "bundled", path: "plugins/alerts" },
+    ];
+    render(
+      <TemplateDetailPage detail={detail} contents={templateContents} fallbackOwner="maker" />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Skills" }));
+    expect(screen.getByText("Bundled Research")).toBeTruthy();
+    expect(screen.getByText("skills/research")).toBeTruthy();
+    expect(screen.queryByText(/Version/)).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Plugins" }));
+    expect(screen.getAllByText("plugins/alerts")).toHaveLength(2);
+    expect(screen.queryByText(/ClawHub/)).toBeNull();
+  });
+
+  it("lists skills, plugins and heartbeat work delivered as workspace files in their tabs", () => {
+    renderTemplate({
+      contents:
+        "---\n" +
+        JSON.stringify({
+          ...manifest,
+          agent: { ...manifest.agent, heartbeat: { every: "1h" } },
+          workspace: {
+            bootstrapFiles: { "HEARTBEAT.md": { source: "workspace/HEARTBEAT.md" } },
+            files: [
+              {
+                source: "workspace/skills/food-diary/SKILL.md",
+                path: "skills/food-diary/SKILL.md",
+              },
+              { source: "workspace/review.md", path: ".agents/skills/team/review/SKILL.md" },
+              // OpenClaw does not descend below an identified skill directory.
+              {
+                source: "workspace/skills/food-diary/examples/demo/SKILL.md",
+                path: "skills/food-diary/examples/demo/SKILL.md",
+              },
+              {
+                source: "workspace/alerts.json",
+                path: ".openclaw/extensions/alerts/openclaw.plugin.json",
+              },
+              // Guides and lookalike paths are ordinary files, not installed capabilities.
+              { source: "workspace/reference/automations.md", path: "reference/automations.md" },
+              { source: "workspace/reference/SKILL.md", path: "reference/skills/notes/SKILL.md" },
+              { source: "workspace/skills/README.md", path: "skills/README.md" },
+            ],
+          },
+        }) +
+        "\n---\n# Release instructions",
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "Skills" }));
+    const skills = within(screen.getByRole("list", { name: "Included skills" }));
+    expect(screen.getByText("3 included skills")).toBeTruthy();
+    expect(skills.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "@maker/release-searchVersion 1.2.3 · ClawHub",
+      "food-diaryWorkspace file · skills/food-diary/SKILL.md",
+      "reviewWorkspace file · .agents/skills/team/review/SKILL.md",
+    ]);
+    fireEvent.click(screen.getByRole("tab", { name: "Plugins" }));
+    expect(screen.getByText("2 included plugins")).toBeTruthy();
+    expect(
+      within(screen.getByRole("list", { name: "Included plugins" }))
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual([
+      "@maker/release-alertsVersion 2.0.0 · ClawHub",
+      "alertsWorkspace file · .openclaw/extensions/alerts/openclaw.plugin.json",
+    ]);
+    fireEvent.click(screen.getByRole("tab", { name: "Automations" }));
+    const automations = within(screen.getByRole("list", { name: "Included automations" }));
+    const jobs = automations.getAllByRole("listitem");
+    expect(jobs).toHaveLength(2);
+    expect(jobs[0].textContent).toContain("Weekday release brief");
+    expect(jobs[1].textContent).toBe(
+      "Heartbeat checklistWorkspace file · HEARTBEAT.md · Every 1h" +
+        "OpenClaw converts this checklist into interval automations when the Template is added.",
+    );
+  });
+
+  it("shows workspace-file skills for a Template without declared dependencies", () => {
+    const detail = packageDetail();
+    detail.package!.templateInventory = [];
+    render(
+      <TemplateDetailPage
+        detail={detail}
+        contents={
+          "---\n" +
+          JSON.stringify({
+            schemaVersion: 1,
+            agent: { id: "myfitnessclaw" },
+            workspace: {
+              files: [
+                {
+                  source: "workspace/skills/food-diary/SKILL.md",
+                  path: "skills/food-diary/SKILL.md",
+                },
+                { source: "workspace/reference/automations.md", path: "reference/automations.md" },
+              ],
+            },
+          }) +
+          "\n---\n# MyFitnessClaw"
+        }
+        fallbackOwner="maker"
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Skills" }));
+    expect(screen.getByText("1 included skill")).toBeTruthy();
+    expect(screen.getByText("food-diary")).toBeTruthy();
+    expect(screen.queryByText("No skills are included in this Template.")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Plugins" }));
+    expect(screen.getByText("No plugins are included in this Template.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "Automations" }));
+    expect(screen.getByText("No automations are included in this Template.")).toBeTruthy();
   });
 
   it("supports roving focus, wrapping arrow keys, Home and End with linked panels", () => {
@@ -349,10 +600,32 @@ describe("Template detail composition and interactions", () => {
     expect(document.activeElement).toBe(claw);
   });
 
+  it("prefixes an unscoped package with its publisher, like a skill install", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    renderTemplate({ name: "release-brief" });
+    fireEvent.click(screen.getByRole("button", { name: "Copy template install command" }));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith("openclaw templates add @maker/release-brief"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Desktop" }));
+    expect(screen.getByRole("link", { name: "Install in OpenClaw" }).getAttribute("href")).toBe(
+      "openclaw://templates/install?name=%40maker%2Frelease-brief",
+    );
+  });
+
+  it("words the prompt for an unscoped package with its publisher", () => {
+    // The prompt tab only remains when the Desktop action is unavailable.
+    renderTemplate({ name: "release-brief", version: null });
+    fireEvent.click(screen.getByRole("button", { name: "Prompt" }));
+    expect(screen.getByText("Install the @maker/release-brief template from ClawHub")).toBeTruthy();
+  });
+
   it("copies the real package install command and reports success", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
     renderTemplate();
+    fireEvent.click(screen.getByRole("button", { name: "CLI" }));
     const button = screen.getByRole("button", { name: "Copy template install command" });
     fireEvent.click(button);
     await waitFor(() => expect(button.getAttribute("data-copy-state")).toBe("copied"));
@@ -363,19 +636,71 @@ describe("Template detail composition and interactions", () => {
     expect(document.querySelector(".skill-install-command-verb")?.textContent).toBe(
       "openclaw templates add",
     );
-    fireEvent.click(screen.getByRole("button", { name: "Prompt" }));
-    expect(screen.getByRole("button", { name: "Prompt" }).getAttribute("aria-pressed")).toBe(
+    fireEvent.click(screen.getByRole("button", { name: "Desktop" }));
+    expect(screen.getByRole("button", { name: "Desktop" }).getAttribute("aria-pressed")).toBe(
       "true",
     );
-    expect(screen.getByText("Install the @maker/release-brief template from ClawHub")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Copy OpenClaw prompt" }));
-    await waitFor(() =>
-      expect(writeText).toHaveBeenLastCalledWith(
-        "Install the @maker/release-brief template from ClawHub",
-      ),
+    expect(screen.getByRole("link", { name: "Install in OpenClaw" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Copy template install command" })).toBeNull();
+  });
+
+  it.each([
+    [
+      "retired fields",
+      '---\n{"schemaVersion":1,"agent":{"id":"historical"},"packages":[]}\n---\n# Published instructions',
+    ],
+    ["malformed YAML", "---\nagent: [\n---\n# Published instructions"],
+    ["missing document", null],
+  ])("blocks both install-copy actions and explains how to repair %s", (_label, contents) => {
+    renderTemplate({ contents });
+    const warning = screen.getByRole("status");
+    expect(warning.textContent).toContain("cannot be added");
+    expect(warning.textContent).toContain("publish a new version");
+    expect(
+      screen.getByRole("link", { name: "Template migration guide" }).getAttribute("href"),
+    ).toBe("/docs/templates");
+    expect(
+      screen.getByRole("link", { name: "Download release archive" }).getAttribute("href"),
+    ).toBe("/api/v1/packages/%40maker%2Frelease-brief/versions/0.1.0/artifact/download");
+    expect(screen.queryByRole("button", { name: "Copy template install command" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Install in OpenClaw" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Prompt" }));
+    expect(screen.queryByRole("button", { name: "Copy OpenClaw prompt" })).toBeNull();
+    if (contents !== null) {
+      const original = screen.getByText("View original CLAW.md").closest("details");
+      expect(original?.querySelector("code")?.textContent).toBe(contents);
+    } else {
+      expect(screen.queryByText("View original CLAW.md")).toBeNull();
+      expect(warning.textContent).toContain("Reload this page");
+    }
+  });
+
+  it("uses the stored profile count to block a retired sidecar even when CLAW.md parses", () => {
+    const contents =
+      '---\n{"schemaVersion":1,"agent":{"id":"historical"}}\n---\n# Original instructions';
+    expect(parseTemplateDocument(contents).manifest).not.toBeNull();
+    renderTemplate({
+      contents,
+      manifestSummary: {
+        ...packageDetail().package!.templateManifestSummary!,
+        profiles: { count: 1, hasOpenClaw: true },
+      },
+    });
+    expect(screen.getByRole("status").textContent).toContain("retired Template profiles");
+    expect(screen.queryByRole("button", { name: "Copy template install command" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Install in OpenClaw" })).toBeNull();
+    expect(screen.getByText("View original CLAW.md").closest("details")?.textContent).toContain(
+      contents,
     );
-    fireEvent.click(screen.getByRole("button", { name: "CLI" }));
-    expect(screen.getByRole("button", { name: "Copy template install command" })).toBeTruthy();
+  });
+
+  it("shows an unsupported original document as escaped text without executing its markup", () => {
+    const contents =
+      '---\n{"schemaVersion":1,"agent":{"id":"historical"},"packages":[]}\n---\n<script>alert("archive")</script>';
+    renderTemplate({ contents });
+    const original = screen.getByText("View original CLAW.md").closest("details");
+    expect(original?.querySelector("code")?.textContent).toBe(contents);
+    expect(original?.querySelector("script")).toBeNull();
   });
 
   it("truthfully reports clipboard failure", async () => {
@@ -384,35 +709,57 @@ describe("Template detail composition and interactions", () => {
       value: { writeText: vi.fn().mockRejectedValue(new Error("Denied")) },
     });
     renderTemplate();
+    fireEvent.click(screen.getByRole("button", { name: "CLI" }));
     const button = screen.getByRole("button", { name: "Copy template install command" });
     fireEvent.click(button);
     await waitFor(() => expect(button.getAttribute("data-copy-state")).toBe("failed"));
   });
 
   it.each([
-    ["pending", /Security review pending/],
-    ["not-run", /Security review has not started/],
-    ["suspicious", /Security scan flagged/],
-    ["malicious", /marked this Template as malicious/],
-  ] as const)("preserves %s warnings and gates install copy", (status, warning) => {
-    renderTemplate({ status });
-    expect(screen.getByText("Unavailable")).toBeTruthy();
-    expect(screen.getAllByText(warning).length).toBeGreaterThan(0);
-    expect(screen.queryByRole("button", { name: "Copy template install command" })).toBeNull();
-    expect(document.querySelector(".skill-install-command")?.textContent).toBe(
-      "openclaw templates add @maker/release-brief",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Prompt" }));
-    expect(screen.queryByRole("button", { name: "Copy OpenClaw prompt" })).toBeNull();
-    if (status === "suspicious" || status === "malicious")
-      expect(screen.getByRole("alert")).toBeTruthy();
-  });
+    ["pending", "pending", "Pending", "0"],
+    ["not-run", "pending", "Pending", "0"],
+    ["suspicious", "suspicious", "Review", "2"],
+    ["malicious", "malicious", "Malicious", "1"],
+    [undefined, "pending", "Pending", "0"],
+  ] as const)(
+    "keeps %s security in the sidebar and gates copy without inline subtext",
+    (status, auditStatus, label, level) => {
+      const summary = "Release audit details remain available.";
+      renderTemplate({ status, llmAnalysis: { status: auditStatus, checkedAt: 1, summary } });
+      const install = screen.getByRole("region", { name: "Install Template" });
+      expect(install.querySelector("p")).toBeNull();
+      expect(install.querySelector(".template-detail-install-warning")).toBeNull();
+      expect(within(install).queryByRole("alert")).toBeNull();
+      expect(within(install).queryByRole("status")).toBeNull();
+      const metadata = screen.getByRole("complementary", { name: "Template metadata" });
+      expect(within(metadata).getByText("Security audit")).toBeTruthy();
+      expect(within(metadata).getByText(label)).toBeTruthy();
+      expect(within(metadata).getByText(summary)).toBeTruthy();
+      const link = within(metadata).getByRole("link", { name: "View Security Audit" });
+      expect(link.getAttribute("title")).toBe(summary);
+      expect(document.getElementById(link.getAttribute("aria-describedby")!)?.textContent).toBe(
+        summary,
+      );
+      expect(metadata.querySelector(".security-audit-meter")?.getAttribute("data-level")).toBe(
+        level,
+      );
+      expect(screen.queryByRole("button", { name: "Copy template install command" })).toBeNull();
+      expect(screen.queryByRole("link", { name: "Install in OpenClaw" })).toBeNull();
+      expect(document.querySelector(".skill-install-command")?.textContent).toBe(
+        "openclaw templates add @maker/release-brief",
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Prompt" }));
+      expect(screen.queryByRole("button", { name: "Copy OpenClaw prompt" })).toBeNull();
+    },
+  );
 
   it("does not offer install copy for a clean package without a release", () => {
     renderTemplate({ version: null });
     expect(screen.getByText("Not available")).toBeTruthy();
-    expect(screen.getByText(/no current release/)).toBeTruthy();
+    expect(screen.queryByText(/no current release/)).toBeNull();
+    expect(screen.getByRole("region", { name: "Install Template" }).querySelector("p")).toBeNull();
     expect(screen.queryByRole("button", { name: "Copy template install command" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Install in OpenClaw" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Prompt" }));
     expect(screen.queryByRole("button", { name: "Copy OpenClaw prompt" })).toBeNull();
   });
@@ -537,9 +884,30 @@ describe("Template detail composition and interactions", () => {
 });
 
 describe("Template document handling", () => {
+  it.each(["automations"])("reads published %s as canonical automations", (key) => {
+    const { automations, ...portable } = manifest;
+    const parsed = parseTemplateDocument(
+      `---\n${JSON.stringify({ ...portable, [key]: automations })}\n---\n# Instructions`,
+    );
+    expect(parsed.manifest?.automations).toEqual(automations);
+    expect(parsed.manifest).not.toHaveProperty("cronJobs");
+  });
+
+  it("keeps instructions readable when conflicting automation keys invalidate the manifest", () => {
+    expect(
+      parseTemplateDocument(
+        `---\n${JSON.stringify({ ...manifest, cronJobs: [] })}\n---\n# Instructions`,
+      ),
+    ).toEqual({
+      markdown: "# Instructions",
+      manifest: null,
+    });
+  });
+
   it("strips BOM and CRLF frontmatter while retaining the published Markdown", () => {
     const parsed = parseTemplateDocument("\uFEFF" + templateContents.replace(/\n/g, "\r\n"));
-    expect(parsed.manifest?.packages).toHaveLength(2);
+    expect(parsed.manifest?.skills).toHaveLength(1);
+    expect(parsed.manifest?.plugins).toHaveLength(1);
     expect(parsed.markdown).toContain("# Release instructions");
     expect(parsed.markdown).not.toContain("schemaVersion");
   });

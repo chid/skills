@@ -19,8 +19,9 @@ See also: [acceptable-usage.md](./acceptable-usage.md) for the marketplace polic
 - Offline metadata replaces all ASCII controls and DEL, collapses whitespace,
   trims, and applies its own length limit. Offline Markdown preserves bundle
   whitespace and applies its existing nullable-input and truncation rules.
-- Keep export authentication, storage access, file exclusions, and byte budgets
-  at their existing caller boundaries.
+- `convex/lib/securityDatasetContent.ts` owns shared storage-backed content reads,
+  file exclusions, and per-file/per-artifact byte budgets. Callers retain export
+  authentication, row validation, response-wide budgets, pagination, and transport.
 
 ## Anonymous API ingress
 
@@ -545,10 +546,20 @@ See also: [acceptable-usage.md](./acceptable-usage.md) for the marketplace polic
   exact pre-publication worker through the production GitHub App as soon as the
   attempt becomes pending; the scheduled worker remains recovery for missed
   dispatches.
+- Legacy pre-publication scanner subprocesses use the shared worker runner with
+  capture limits of 32 MiB stdout and 1 MiB stderr. Output overflow and timeout
+  failures keep the attempt unpublished; scanner verdict exit codes remain
+  scanner-specific.
 - For pending-check and ready-finalization attempts, duplicate targeted recovery
   against a live foreign lease returns no work. It preserves the existing claim
   ID and expiry without falling through to another claim path; the same claim
   may resume its own lease.
+- Retriable finalization failures release both the finalization claim and the
+  finalization-only worker’s check reservation, so the next worker can retry
+  immediately without waiting for the scan lease. Cleanup requires the current
+  finalizing status and matching finalization claim ID; stale cleanup must not
+  release a replacement worker’s reservation. Passing checks and retained
+  artifacts are preserved, and scan lease durations are unchanged.
 - An explicitly targeted worker can resume an expired finalizing attempt while
   its retained artifacts remain available and both primary checks have passed.
   Admission validates the same current authority, original scope, inventory,
@@ -667,6 +678,15 @@ See also: [acceptable-usage.md](./acceptable-usage.md) for the marketplace polic
   separately from risk `status`; absent completeness stays unknown. A benign
   judge does not erase partial inspection provenance. Secret and unsafe
   bytecode rejection remain independent gates.
+- A completed native SkillSpector invocation may exit 1 because it found issues,
+  retaining the native `exit status 1` diagnostic and stderr. Typed worker
+  consumers accept that findings exit only with actual command/timing provenance,
+  a nonempty usable findings report explicitly declaring successful execution,
+  and explicit successful, complete accounting. Unknown process errors, crash
+  exits, unsuccessful/malformed evidence, missing required scanners and failed
+  judges still fail closed. The original report and process diagnostics remain
+  unchanged; the completed independent judge remains the risk authority, so
+  malicious still blocks and suspicious retains its warning semantics.
 - Published skill verification retains complete upstream A.I.G and SkillSpector
   JSON in a version-owned storage blob, separate from capped database summaries.
   `/verify` returns these reports under `security.scannerReports`, alongside the
@@ -693,6 +713,29 @@ See also: [acceptable-usage.md](./acceptable-usage.md) for the marketplace polic
   summary. The plugin package root is never a fallback SkillSpector target;
   packages with no bundled roots provide ClawScan an explicit not-applicable
   result. This is not a prepublication-worker contract.
+- Bundled-skill execution may run at most two OpenAI roots concurrently, with
+  five process-wide model requests per root, preserving the pinned scanner's
+  existing total ceiling of ten. Other providers retain serial roots and their
+  existing defaults. Keep each child deadline and the 20-minute aggregate
+  deadline. Findings aggregate in canonical root order; every root must finish
+  before handing off to ClawScan. After a failure, stop admitting roots, cancel
+  in-flight siblings and join their confirmed process-group cleanup before
+  returning failure. Only normal exit-1 findings with confirmed process-group
+  absence can be accepted; cancellation, timeout, output-limit, observer and
+  cleanup failures cannot supply findings-exit results. Command cancellation
+  must reject already-cancelled work
+  without spawning and remove its listener after termination; arbitrary abort
+  reasons must not enter errors or diagnostics.
+- The bundled-skill stage must not report any outcome while a spawned root's
+  process group is unconfirmed. Joining a cancelled sibling is not confirmation:
+  its command can settle after the cleanup deadline expires, with an
+  output-limit or observer failure that outranks the unconfirmed group, or
+  because the group could not be signalled. When any spawned root settles
+  without a termination report of process-group absence, the stage fails with
+  the cleanup failure kind and that root's diagnostic, in place of the failure
+  that triggered cancellation, and never hands off to ClawScan. The lowest such
+  root index is reported. A root rejected before spawning, or whose spawn
+  failed, created no process group and keeps its own error.
 - Current skill and plugin scans are queued through `securityScanJobs` and
   completed by the external Codex worker.
 - VirusTotal is retired. ClawHub no longer uploads skill ZIPs or package

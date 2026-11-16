@@ -234,13 +234,15 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
         headers["Content-Type"] = "application/json";
         body = JSON.stringify(args.body ?? {});
       }
-      const response = await fetchWithTimeout(deps, url, {
-        method: args.method,
-        headers,
-        body,
-      });
-      await ensureResponseOk(response, deps.now, args.acceptedStatuses);
-      return (await response.json()) as unknown;
+      return await fetchWithTimeout(
+        deps,
+        url,
+        { method: args.method, headers, body },
+        async (response) => {
+          await ensureResponseOk(response, deps.now, args.acceptedStatuses);
+          return (await response.json()) as unknown;
+        },
+      );
     }, args.retryCount);
     if (schema) return parseArk(schema, json, "API response");
     return json as T;
@@ -259,7 +261,7 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
 
       const headers: Record<string, string> = { Accept: "application/json" };
       if (args.token) headers.Authorization = `Bearer ${args.token}`;
-      const response = await fetchWithTimeout(
+      return await fetchWithTimeout(
         deps,
         url,
         {
@@ -267,10 +269,12 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
           headers,
           body: args.form,
         },
+        async (response) => {
+          await ensureResponseOk(response, deps.now);
+          return (await response.json()) as unknown;
+        },
         args.timeoutMs ?? UPLOAD_TIMEOUT_MS,
       );
-      await ensureResponseOk(response, deps.now);
-      return (await response.json()) as unknown;
     }, args.retryCount);
     if (schema) return parseArk(schema, json, "API response");
     return json as T;
@@ -285,12 +289,13 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
 
       const headers: Record<string, string> = { Accept: "text/plain" };
       if (args.token) headers.Authorization = `Bearer ${args.token}`;
-      const response = await fetchWithTimeout(deps, url, { method: "GET", headers });
-      const text = await response.text();
-      if (!response.ok) {
-        throwHttpStatusError(response.status, text, response.headers, deps.now);
-      }
-      return text;
+      return await fetchWithTimeout(deps, url, { method: "GET", headers }, async (response) => {
+        const text = await response.text();
+        if (!response.ok) {
+          throwHttpStatusError(response.status, text, response.headers, deps.now);
+        }
+        return text;
+      });
     });
   }
 
@@ -303,9 +308,10 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
 
       const headers: Record<string, string> = {};
       if (args.token) headers.Authorization = `Bearer ${args.token}`;
-      const response = await fetchWithTimeout(deps, url, { method: "GET", headers });
-      await ensureResponseOk(response, deps.now);
-      return new Uint8Array(await response.arrayBuffer());
+      return await fetchWithTimeout(deps, url, { method: "GET", headers }, async (response) => {
+        await ensureResponseOk(response, deps.now);
+        return new Uint8Array(await response.arrayBuffer());
+      });
     });
   }
 
@@ -321,7 +327,7 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
       const headers: Record<string, string> = {};
       if (args.contentType) headers["Content-Type"] = args.contentType;
       if (args.token) headers.Authorization = `Bearer ${args.token}`;
-      const response = await fetchWithTimeout(
+      return await fetchWithTimeout(
         deps,
         args.url,
         {
@@ -329,10 +335,12 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
           headers,
           body: bytesToArrayBuffer(args.bytes),
         },
+        async (response) => {
+          await ensureResponseOk(response, deps.now);
+          return (await response.json()) as unknown;
+        },
         UPLOAD_TIMEOUT_MS,
       );
-      await ensureResponseOk(response, deps.now);
-      return (await response.json()) as unknown;
     }, args.retryCount);
     if (schema) return parseArk(schema, json, "API response");
     return json as T;
@@ -487,21 +495,39 @@ function bytesToArrayBuffer(bytes: Uint8Array) {
   return copy.buffer;
 }
 
-async function fetchWithTimeout(
+async function fetchWithTimeout<T>(
   deps: Pick<HttpClientDeps, "fetchImpl" | "setTimeoutImpl" | "clearTimeoutImpl">,
   url: string,
   init: RequestInit,
+  read: (response: Response) => Promise<T>,
   timeoutMs = REQUEST_TIMEOUT_MS,
-): Promise<Response> {
+): Promise<T> {
   const controller = new AbortController();
   const timeoutSeconds = Math.ceil(timeoutMs / 1000);
-  const timeout = deps.setTimeoutImpl(
-    () => controller.abort(new Error(`Request timed out after ${timeoutSeconds}s`)),
-    timeoutMs,
-  );
+  let timeoutError: Error | null = null;
+  // "connect" = waiting on headers; "body" = reading/classifying after headers.
+  let phase: "connect" | "body" = "connect";
+  let timeoutPhase: "connect" | "body" | null = null;
+  const timeout = deps.setTimeoutImpl(() => {
+    timeoutError = new Error(`Request timed out after ${timeoutSeconds}s`);
+    timeoutPhase = phase;
+    controller.abort(timeoutError);
+  }, timeoutMs);
   try {
-    return await deps.fetchImpl(url, { ...init, signal: controller.signal });
+    // Keep abort armed through json/text/arrayBuffer; curl already uses --max-time.
+    const response = await deps.fetchImpl(url, { ...init, signal: controller.signal });
+    phase = "body";
+    return await read(response);
   } catch (error) {
+    // If the deadline fired during body read, prefer timeout over status errors
+    // (e.g. stalled 429/5xx body must not unlock Retry-After past the deadline).
+    const statusError = error instanceof AbortError ? error.originalError : error;
+    if (
+      timeoutError &&
+      (getHttpErrorStatus(statusError) === undefined || timeoutPhase === "body")
+    ) {
+      throw timeoutError;
+    }
     if (error instanceof Error) throw error;
     const message =
       typeof error === "object" && error !== null && "message" in error
@@ -820,13 +846,37 @@ function getHeader(headers: HeaderSource, key: string): string | undefined {
   return typeof match?.[1] === "string" ? match[1].trim() : undefined;
 }
 
+function curlAuthorizationHeader(token: string | undefined): {
+  args: string[];
+  input?: string;
+} {
+  if (!token) return { args: [] };
+  if (/[\r\n]/.test(token)) throw new Error("Invalid API token");
+  return { args: ["-H", "@-"], input: `Authorization: Bearer ${token}\n` };
+}
+
+function runCurl(
+  deps: Pick<HttpClientDeps, "spawnSyncImpl">,
+  curlArgs: string[],
+  input: string | undefined,
+) {
+  const result = deps.spawnSyncImpl("curl", curlArgs, {
+    encoding: "utf8",
+    input,
+  });
+  if (result.status !== 0) {
+    throw new Error(result.stderr || "curl failed");
+  }
+  return parseCurlBodyAndMeta(result.stdout ?? "");
+}
+
 async function fetchJsonViaCurl(
   deps: Pick<HttpClientDeps, "spawnSyncImpl" | "now">,
   url: string,
   args: RequestArgs,
 ) {
-  const headers = ["-H", "Accept: application/json"];
-  if (args.token) headers.push("-H", `Authorization: Bearer ${args.token}`);
+  const authorization = curlAuthorizationHeader(args.token);
+  const headers = ["-H", "Accept: application/json", ...authorization.args];
   const curlArgs = [
     "--silent",
     "--show-error",
@@ -845,11 +895,7 @@ async function fetchJsonViaCurl(
     curlArgs.push("--data-binary", JSON.stringify(args.body ?? {}));
   }
 
-  const result = deps.spawnSyncImpl("curl", curlArgs, { encoding: "utf8" });
-  if (result.status !== 0) {
-    throw new Error(result.stderr || "curl failed");
-  }
-  const { body, status, headers: responseHeaders } = parseCurlBodyAndMeta(result.stdout ?? "");
+  const { body, status, headers: responseHeaders } = runCurl(deps, curlArgs, authorization.input);
   if ((status < 200 || status >= 300) && !isAcceptedStatus(status, args.acceptedStatuses)) {
     throwHttpStatusError(status, body, responseHeaders, deps.now);
   }
@@ -870,8 +916,8 @@ async function fetchJsonFormViaCurl(
   url: string,
   args: FormRequestArgs,
 ) {
-  const headers = ["-H", "Accept: application/json"];
-  if (args.token) headers.push("-H", `Authorization: Bearer ${args.token}`);
+  const authorization = curlAuthorizationHeader(args.token);
+  const headers = ["-H", "Accept: application/json", ...authorization.args];
 
   const tempDir = await deps.mkdtempImpl(join(deps.tmpdirPath, "clawhub-upload-"));
   try {
@@ -904,11 +950,7 @@ async function fetchJsonFormViaCurl(
       url,
     ];
 
-    const result = deps.spawnSyncImpl("curl", curlArgs, { encoding: "utf8" });
-    if (result.status !== 0) {
-      throw new Error(result.stderr || "curl failed");
-    }
-    const { body, status, headers: responseHeaders } = parseCurlBodyAndMeta(result.stdout ?? "");
+    const { body, status, headers: responseHeaders } = runCurl(deps, curlArgs, authorization.input);
     if (status < 200 || status >= 300) {
       throwHttpStatusError(status, body, responseHeaders, deps.now);
     }
@@ -925,7 +967,7 @@ async function uploadBinaryViaCurl(
   >,
   args: BinaryUploadArgs,
 ) {
-  if (args.token && /[\r\n]/.test(args.token)) throw new Error("Invalid API token");
+  const authorization = curlAuthorizationHeader(args.token);
   const tempDir = await deps.mkdtempImpl(join(deps.tmpdirPath, "clawhub-upload-"));
   try {
     const filePath = join(tempDir, "upload.bin");
@@ -942,17 +984,9 @@ async function uploadBinaryViaCurl(
       "POST",
     ];
     if (args.contentType) curlArgs.push("-H", `Content-Type: ${args.contentType}`);
-    if (args.token) curlArgs.push("-H", "@-");
-    curlArgs.push("--data-binary", `@${filePath}`, args.url);
+    curlArgs.push(...authorization.args, "--data-binary", `@${filePath}`, args.url);
 
-    const result = deps.spawnSyncImpl("curl", curlArgs, {
-      encoding: "utf8",
-      input: args.token ? `Authorization: Bearer ${args.token}\n` : undefined,
-    });
-    if (result.status !== 0) {
-      throw new Error(result.stderr || "curl failed");
-    }
-    const { body, status, headers: responseHeaders } = parseCurlBodyAndMeta(result.stdout ?? "");
+    const { body, status, headers: responseHeaders } = runCurl(deps, curlArgs, authorization.input);
     if (status < 200 || status >= 300) {
       throwHttpStatusError(status, body, responseHeaders, deps.now);
     }
@@ -967,8 +1001,8 @@ async function fetchTextViaCurl(
   url: string,
   args: { token?: string },
 ) {
-  const headers = ["-H", "Accept: text/plain"];
-  if (args.token) headers.push("-H", `Authorization: Bearer ${args.token}`);
+  const authorization = curlAuthorizationHeader(args.token);
+  const headers = ["-H", "Accept: text/plain", ...authorization.args];
   const curlArgs = [
     "--silent",
     "--show-error",
@@ -982,11 +1016,7 @@ async function fetchTextViaCurl(
     ...headers,
     url,
   ];
-  const result = deps.spawnSyncImpl("curl", curlArgs, { encoding: "utf8" });
-  if (result.status !== 0) {
-    throw new Error(result.stderr || "curl failed");
-  }
-  const { body, status, headers: responseHeaders } = parseCurlBodyAndMeta(result.stdout ?? "");
+  const { body, status, headers: responseHeaders } = runCurl(deps, curlArgs, authorization.input);
   if (status < 200 || status >= 300) {
     throwHttpStatusError(status, body, responseHeaders, deps.now);
   }
@@ -1004,27 +1034,21 @@ async function fetchBinaryViaCurl(
   const tempDir = await deps.mkdtempImpl(join(deps.tmpdirPath, "clawhub-download-"));
   const filePath = join(tempDir, "payload.bin");
   try {
-    const headers: string[] = [];
-    if (token) headers.push("-H", `Authorization: Bearer ${token}`);
-
+    const authorization = curlAuthorizationHeader(token);
     const curlArgs = [
       "--silent",
       "--show-error",
       "--location",
       "--max-time",
       String(REQUEST_TIMEOUT_SECONDS),
-      ...headers,
+      ...authorization.args,
       "-o",
       filePath,
       "--write-out",
       CURL_WRITE_OUT_FORMAT,
       url,
     ];
-    const result = deps.spawnSyncImpl("curl", curlArgs, { encoding: "utf8" });
-    if (result.status !== 0) {
-      throw new Error(result.stderr || "curl failed");
-    }
-    const { status, headers: responseHeaders } = parseCurlBodyAndMeta(result.stdout ?? "");
+    const { status, headers: responseHeaders } = runCurl(deps, curlArgs, authorization.input);
     if (status < 200 || status >= 300) {
       const body = await readFileSafe(deps.readFileImpl, filePath);
       throwHttpStatusError(

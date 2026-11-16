@@ -14,7 +14,7 @@
 
 .template-detail-hero {
   max-width: 744px;
-  margin-bottom: 64px;
+  margin-bottom: 40px;
 }
 
 .template-detail-category {
@@ -42,6 +42,36 @@
   overflow-wrap: anywhere;
 }
 
+.template-detail-description[data-expanded="false"] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.template-detail-description-toggle {
+  display: block;
+  margin-top: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.template-detail-description-toggle:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+.template-detail-description-toggle:focus-visible {
+  outline: 2px solid var(--ink-soft);
+  outline-offset: 4px;
+  border-radius: 2px;
+}
+
 .template-detail-publisher {
   display: flex;
   align-items: center;
@@ -66,15 +96,6 @@
   min-width: 0;
 }
 
-.template-detail-install .skill-install-command-header {
-  box-sizing: border-box;
-  min-height: 52px;
-  margin: 0;
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--line);
-  align-items: center;
-}
-
 .template-detail-install .skill-install-panel-title {
   margin: 0;
   font-family: inherit;
@@ -84,19 +105,20 @@
 }
 
 .template-detail-install .skill-install-command-shell {
-  min-height: 54px;
   background: var(--oc-bg-surface);
 }
 
-.template-detail-install-warning {
-  margin: 12px 0 0;
-  color: var(--status-warning-fg);
-  font-size: 14px;
-  line-height: 1.5;
+.template-detail-install .skill-install-command-shell:not(.skill-install-command-shell-cli) {
+  min-height: 54px;
 }
 
-.template-detail-contents {
-  margin-top: 48px;
+.template-detail-metadata {
+  display: grid;
+  gap: 24px;
+}
+
+.template-detail-install {
+  min-width: 0;
 }
 
 .template-detail-tabs {
@@ -229,23 +251,28 @@
   overflow-wrap: anywhere;
 }
 
-.template-detail-security-value {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 2px;
-  align-items: center;
-  line-height: 19.2px;
-}
-
-.template-detail-security-value .security-audit-meter {
-  margin-right: 10px;
-}
-
 .template-detail-content-message {
   margin: 0;
   color: var(--ink-soft);
   font-size: 14px;
   line-height: 1.6;
+}
+
+.template-detail-original {
+  margin-top: 18px;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.template-detail-original summary {
+  cursor: pointer;
+}
+
+.template-detail-original pre {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
 }
 
 .template-detail-entry-list {
@@ -325,7 +352,7 @@
   }
 }
 
-@media (max-width: 800px) {
+@media (max-width: 900px) {
   .template-detail-page {
     padding: 36px 20px 48px;
   }
@@ -340,10 +367,14 @@
   }
 
   .template-detail-metadata {
-    grid-row: 1;
+    grid-row: auto;
   }
 
   .template-detail-panel {
     padding: 20px;
+  }
+
+  .template-detail-main > .template-detail-install {
+    margin-bottom: 36px;
   }
 }

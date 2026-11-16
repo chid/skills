@@ -5,6 +5,8 @@ import { register as registerRateLimiter } from "@convex-dev/rate-limiter/test";
 import { convexTest } from "convex-test";
 import { unzipSync } from "fflate";
 import { describe, expect, it, vi } from "vitest";
+import { createActiveSkillSeedDefaults } from "../src/__tests__/helpers/activeSkillSeed";
+import { createPackageSeedDefaults } from "../src/__tests__/helpers/packageSeed";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import { extractPackageDigestFields, upsertPackageSearchDigest } from "./lib/packageSearchDigest";
@@ -40,18 +42,13 @@ async function fixture() {
     });
     const storageId = await ctx.storage.store(new Blob(["visible bytes"]));
     const pkg = await ctx.db.insert("packages", {
+      ...createPackageSeedDefaults(),
       name,
       normalizedName: name,
       displayName: name,
       ownerUserId: owner,
-      family: "code-plugin",
-      channel: "community",
-      isOfficial: false,
       scanStatus: "clean",
-      tags: {},
       stats: { downloads: 0, installs: 0, stars: 0, versions: 2 },
-      createdAt: 1,
-      updatedAt: 1,
     });
     const values = {
       packageId: pkg,
@@ -74,18 +71,14 @@ async function fixture() {
       publicationStatus: "published",
     });
     const foreignPackage = await ctx.db.insert("packages", {
+      ...createPackageSeedDefaults(),
       name: "foreign-plugin",
       normalizedName: "foreign-plugin",
       displayName: "foreign",
       ownerUserId: owner,
-      family: "code-plugin",
       channel: "private",
-      isOfficial: false,
       scanStatus: "clean",
-      tags: {},
       stats: { downloads: 0, installs: 0, stars: 0, versions: 1 },
-      createdAt: 1,
-      updatedAt: 1,
     });
     const foreign = await ctx.db.insert("packageReleases", {
       ...values,
@@ -111,6 +104,45 @@ const withheld = [
 ] satisfies Array<Partial<Doc<"packageReleases">>>;
 
 describe("checked package release selections", () => {
+  it.each(["quarantined", "revoked"] as const)(
+    "retains %s authority through scoped Template archive reads and cookie fallback",
+    async (state) => {
+      const { t, pkg, selected, owner } = await fixture();
+      const templateName = "@visibility-owner/brief";
+      await t.run(async (ctx) => {
+        await ctx.db.patch(pkg, {
+          name: templateName,
+          normalizedName: templateName,
+          family: "claw",
+        });
+        await ctx.db.patch(selected, {
+          artifactKind: "npm-pack",
+          clawpackStorageId: await ctx.storage.store(new Blob(["must not escape moderation"])),
+          manualModeration: {
+            state,
+            reason: "private reviewer note",
+            reviewerUserId: owner,
+            updatedAt: 1,
+          },
+        });
+      });
+      const path = "/api/v1/packages/" + encodeURIComponent(templateName) + "/versions/2.0.0";
+      const internalVersion = await t.query(internal.packages.getVersionByNameForViewerInternal, {
+        name: templateName,
+        version: "2.0.0",
+      });
+      expect(internalVersion?.version).toMatchObject({ manualModeration: { state } });
+      const headerCases: Record<string, string>[] = [{}, { Cookie: "unrelated=1" }];
+      for (const headers of headerCases) {
+        const metadata = await t.fetch(path, { headers });
+        expect(metadata.status).toBe(200);
+        expect(await metadata.text()).not.toContain("private reviewer note");
+        const archive = await t.fetch(path + "/artifact/download", { headers });
+        expect(archive.status).toBe(403);
+        expect(await archive.text()).not.toContain("must not escape moderation");
+      }
+    },
+  );
   it("preserves an old bundle release family under a native current package", async () => {
     const { t, selected } = await fixture();
     await t.run((ctx) => ctx.db.patch(selected, { pluginFamily: "bundle-plugin" }));
@@ -352,15 +384,11 @@ describe("checked package release selections", () => {
     const { t, owner } = await fixture();
     const selected = await t.run(async (ctx) => {
       const skillId = await ctx.db.insert("skills", {
+        ...createActiveSkillSeedDefaults(),
         slug: "skill-alias",
         displayName: "Skill alias",
         ownerUserId: owner,
-        tags: {},
-        badges: {},
-        moderationStatus: "active",
         stats: { comments: 0, downloads: 0, stars: 0, versions: 2 },
-        createdAt: 1,
-        updatedAt: 1,
       });
       const storageId = await ctx.storage.store(new Blob(["# Skill alias"]));
       const base = {

@@ -1,33 +1,32 @@
+import type {
+  PackageArtifactSummary,
+  ApiV1PackageVersionPublicationResponse,
+  PackageChannel,
+  PackageFamily as PublicPackageFamily,
+  PluginCategorySlug,
+  PackageModerationQueueStatus,
+  PackageOfficialMigrationListPhase,
+  PackageOfficialMigrationPhase,
+  ServerPackagePublishRequest,
+} from "clawhub-schema";
 import {
-  ServerPackagePublishRequestSchema,
-  MANAGED_MCP_DEFINITION_PATH,
-  PACKAGE_CATEGORY_BATCH_LIMIT,
-  validateTemplatePackageContents,
-  getCatalogTopicSlugs,
-  getPackageScopeOwnerMismatch,
-  getPluginDiscoveryExclusion,
   INTERNAL_UNCATEGORIZED_CATEGORY,
   isPluginCategorySlug,
   isTemplateCategorySlug,
-  TEMPLATE_CATEGORY_DEFINITIONS,
   normalizeCatalogTopic,
   normalizeCatalogTopics,
   normalizePluginCategories,
-  parseArk,
   resolvePluginCategories,
+} from "clawhub-schema/catalogMetadata";
+import { MANAGED_MCP_DEFINITION_PATH } from "clawhub-schema/managedMcpUrls";
+import { validateOpenClawExternalCodePluginPackageContents } from "clawhub-schema/openclawContract";
+import { PACKAGE_CATEGORY_BATCH_LIMIT } from "clawhub-schema/packageLimits";
+import { getPackageScopeOwnerMismatch } from "clawhub-schema/packageNames";
+import {
+  getPluginDiscoveryExclusion,
   resolveStoredPluginCategories,
-  selectPluginManifest,
-  validateOpenClawExternalCodePluginPackageContents,
-  type PackageArtifactSummary,
-  type ApiV1PackageVersionPublicationResponse,
-  type PackageChannel,
-  type PackageFamily as PublicPackageFamily,
-  type PluginCategorySlug,
-  type PackageModerationQueueStatus,
-  type PackageOfficialMigrationListPhase,
-  type PackageOfficialMigrationPhase,
-  type ServerPackagePublishRequest,
-} from "clawhub-schema";
+} from "clawhub-schema/pluginCategories";
+import { selectPluginManifest } from "clawhub-schema/pluginInput";
 import { getPage, type IndexKey } from "convex-helpers/server/pagination";
 import { paginationOptsValidator, type PaginationOptions } from "convex/server";
 import { ConvexError, v } from "convex/values";
@@ -42,8 +41,8 @@ import {
   internalQuery,
   mutation,
   query,
+  syncPackageSearchDigestForPackageId,
 } from "./functions";
-import { compareCatalogSearchEntries } from "./httpApiV1/packagesV1";
 import {
   assertAdmin,
   assertModerator,
@@ -61,8 +60,12 @@ import {
   readArtifactReportStatus,
   appendPackageModerationEventLog,
 } from "./lib/artifactModeration";
+import { compareCatalogSearchEntries } from "./lib/catalogPage";
+import {
+  type CatalogTextMatch as PackageSearchMatch,
+  matchCatalogText,
+} from "./lib/catalogTextMatch";
 import { generatePackageChangelogPreview } from "./lib/changelog";
-import { sha256Hex } from "./lib/clawpack";
 import {
   ACTIVITY_TREND_DAYS,
   buildDailyMetricTrends,
@@ -76,9 +79,11 @@ import {
 import { endorAnalysisSchema, endorAnalysisValidator } from "./lib/endorAnalysis";
 import { assertFeaturedCapacity } from "./lib/featuredPolicy";
 import { storedFilesValidator } from "./lib/fileValidators";
+import { runActionRef, runMutationRef, runQueryRef } from "./lib/functionRefs";
 import { requireGitHubAccountAge } from "./lib/githubAccount";
 import { normalizeGitHubRepository } from "./lib/githubActionsOidc";
 import { readGlobalPublicPluginsCount } from "./lib/globalStats";
+import { sha256Hex } from "./lib/hash";
 import {
   decodeIndexCursor as decodePackageIndexCursor,
   decodeIndexKeyValue as decodePackageIndexKeyValue,
@@ -107,6 +112,7 @@ import {
   viewerCanAccessPackageOwner,
   canViewerReadPackage,
   digestMatchesFilters,
+  isTemplateCatalogPublisherAvailable,
   digestMatchesSearchFilters,
   toPublicPackageListItem,
   getPackageByNormalizedName,
@@ -152,6 +158,11 @@ import {
   resolvePackageReleaseFamily,
 } from "./lib/packageReleaseFamily";
 import {
+  type PackagePublishActor,
+  packagePublishActorValidator,
+  packageTemplateInventoryValidator,
+} from "./lib/packageReleaseValidators";
+import {
   hasNoPublishedPackageVersions,
   isPublishedPackageRelease,
 } from "./lib/packageReleaseVisibility";
@@ -167,7 +178,7 @@ import {
   type SdkUsageReport,
 } from "./lib/packageSdkUsageContract";
 import { readStagedSdkUsageReport } from "./lib/packageSdkUsageStorage";
-import { extractPackageDigestFields, upsertPackageSearchDigest } from "./lib/packageSearchDigest";
+import { extractPackageDigestFields } from "./lib/packageSearchDigest";
 import {
   getPackageTrustReasons,
   isPackageBlockedFromPublic,
@@ -189,10 +200,6 @@ import {
   type PluginCategoryClassification,
 } from "./lib/pluginCategoryClassificationContract";
 import { isEnglishPluginListing } from "./lib/pluginDiscovery";
-import {
-  listCuratedPluginCategoryPage,
-  listPluginOverviewCategory,
-} from "./lib/pluginDiscoveryQueries";
 import { isPluginInspectorReleaseScanDispatchEnabled } from "./lib/pluginInspectorReleaseScan";
 import {
   assertPluginScanEvidence,
@@ -201,6 +208,10 @@ import {
 } from "./lib/pluginScanRouting";
 import { toPublicPublisher } from "./lib/public";
 import { assertOperationalPackageRetryFinalization } from "./lib/publishAttemptOperationalRecovery";
+import {
+  ACTIVE_PUBLISH_ATTEMPT_STATUSES,
+  failedPublishAttemptPatch,
+} from "./lib/publishAttemptState";
 import {
   assertCanManageOwnedResource,
   canAccessPublisherOwnerScope,
@@ -233,12 +244,13 @@ import {
   verificationRank,
   type SearchTrustSignals,
 } from "./lib/searchRanking";
-import { matchesAllTokens, matchesExploratoryTokenPrefixes, tokenize } from "./lib/searchText";
+import { tokenize } from "./lib/searchText";
 import {
   aigAnalysisValidator,
   skillSpectorAnalysisValidator,
 } from "./lib/securityAnalysisValidators";
-import { buildPackageInventoryDigest, hashSkillFiles } from "./lib/skills";
+import { hashSkillFiles } from "./lib/skills/fileHash";
+import { buildPackageInventoryDigest } from "./lib/skills/skillMarkdown";
 import { buildDeterministicPackageZip } from "./lib/skillZip";
 import { classifyTemplateCategories } from "./lib/templateCategoryClassification";
 import {
@@ -248,7 +260,6 @@ import {
   type StoredPackageFamily,
 } from "./lib/templateStorage";
 import { PACKAGE_TRENDING_LEADERBOARD_KIND } from "./packageLeaderboards";
-import { ACTIVE_PUBLISH_ATTEMPT_STATUSES, failedPublishAttemptPatch } from "./publishAttempts";
 import schema, { llmAnalysisValidator } from "./schema";
 type PackageFamily = StoredPackageFamily;
 
@@ -527,19 +538,6 @@ const hardDeletePackageSourceValidator = v.union(
   v.literal("publisher.delete"),
 );
 type OwnedPackageScanScope = "ownerUserId" | "personalPublisher";
-type PackagePublishActor =
-  | {
-      kind: "user";
-      userId: Id<"users">;
-    }
-  | {
-      kind: "github-actions";
-      repository: string;
-      workflow: string;
-      runId: string;
-      runAttempt: string;
-      sha: string;
-    };
 type PackagePublishAuthContext =
   | {
       kind: "user";
@@ -811,30 +809,6 @@ type StablePackageDiscoveryCursorState = {
 };
 const OFFICIAL_FIRST_PACKAGE_CATEGORY_CURSOR_PREFIX = "pkgofficialfirst:";
 
-async function runQueryRef<T>(
-  ctx: { runQuery: (ref: never, args: never) => Promise<unknown> },
-  ref: unknown,
-  args: unknown,
-): Promise<T> {
-  return (await ctx.runQuery(ref as never, args as never)) as T;
-}
-
-async function runMutationRef<T>(
-  ctx: { runMutation: (ref: never, args: never) => Promise<unknown> },
-  ref: unknown,
-  args: unknown,
-): Promise<T> {
-  return (await ctx.runMutation(ref as never, args as never)) as T;
-}
-
-async function runActionRef<T>(
-  ctx: { runAction: (ref: never, args: never) => Promise<unknown> },
-  ref: unknown,
-  args: unknown,
-): Promise<T> {
-  return (await ctx.runAction(ref as never, args as never)) as T;
-}
-
 async function runAfterRef(
   ctx: {
     scheduler: {
@@ -868,6 +842,7 @@ type PublicPackageDoc = {
   verification?: Doc<"packages">["verification"];
   artifact?: PackageArtifactSummary;
   templateManifestSummary?: Doc<"packageReleases">["clawManifestSummary"];
+  templateInventory?: Doc<"packageReleases">["templateInventory"];
   scanStatus?: Doc<"packages">["scanStatus"];
   stats: Doc<"packages">["stats"];
   createdAt: number;
@@ -1006,6 +981,10 @@ function toPublicPackage(
         : isPublishedPackageRelease(latestRelease)
           ? packageArtifactSummary(latestRelease)
           : undefined,
+    templateInventory:
+      pkg.family === "claw" && isPublishedPackageRelease(latestRelease)
+        ? latestRelease.templateInventory
+        : undefined,
     templateManifestSummary:
       pkg.family === "claw" && isPublishedPackageRelease(latestRelease)
         ? latestRelease.clawManifestSummary
@@ -1048,6 +1027,7 @@ function toPublicPackageRelease(release: Doc<"packageReleases">, family: Package
       npmUnpackedSize: release.npmUnpackedSize,
       npmFileCount: release.npmFileCount,
       templateManifestSummary: release.clawManifestSummary,
+      templateInventory: release.templateInventory,
       compatibility: release.compatibility,
       runtimeId: release.runtimeId,
       sourceRepo: release.sourceRepo,
@@ -1070,6 +1050,7 @@ function toPublicPluginRelease(release: Doc<"packageReleases">) {
   const {
     capabilities: _capabilities,
     clawManifestSummary: _clawManifestSummary,
+    templateInventory: _templateInventory,
     extractedTemplateManifest: _extractedTemplateManifest,
     ...publicRelease
   } = release as Doc<"packageReleases"> & {
@@ -1161,30 +1142,6 @@ function packageArtifactSummary(
     sha256: getPackageReleaseArtifactSha256(release) ?? undefined,
     format: "zip",
   };
-}
-
-async function isTemplateCatalogPublisherAvailable(
-  ctx: DbReaderCtx,
-  pkg: Pick<PackageDigestLike, "family" | "normalizedName" | "ownerPublisherId">,
-  cache?: Map<Id<"publishers">, Promise<Doc<"publishers"> | null>>,
-) {
-  if (pkg.family !== "claw") return true;
-  if (!pkg.ownerPublisherId) return false;
-  const publisherId = pkg.ownerPublisherId;
-  let ownerPromise = cache?.get(publisherId);
-  if (!ownerPromise) {
-    ownerPromise = ctx.db.get(publisherId);
-    cache?.set(publisherId, ownerPromise);
-  }
-  const owner = await ownerPromise;
-  // Community discovery uses the same owner/scope boundary as publication;
-  // Official status belongs to the separate official feed and trust badges.
-  return Boolean(
-    owner &&
-    owner.deletedAt === undefined &&
-    owner.deactivatedAt === undefined &&
-    !getPackageScopeOwnerMismatch(pkg.normalizedName, owner.handle),
-  );
 }
 
 async function upsertPackageBadge(
@@ -1434,99 +1391,22 @@ async function getOptionalViewerUserId(ctx: QueryCtx | MutationCtx) {
   return await getOptionalActiveAuthUserId(ctx);
 }
 
-const EXPLORATORY_SEARCH_MIN_TOKEN_LENGTH = 3;
-
-type PackageSearchMatch = {
-  rankTier: number;
-  score: number;
-};
-
 function packageSearchMatch(
   digest: PackageDigestLike,
   queryText: string,
 ): PackageSearchMatch | null {
-  const needle = queryText.toLowerCase();
-  const queryTokens = tokenize(queryText);
-  if (queryTokens.length === 0) return null;
-  const normalized = digest.normalizedName.toLowerCase();
-  const display = digest.displayName.toLowerCase();
-  const runtimeId = digest.runtimeId?.toLowerCase() ?? "";
-  const ownerHandle = digest.ownerHandle?.toLowerCase() ?? "";
-  const nameTokens = tokenize(normalized);
-  const displayTokens = tokenize(display);
-  const runtimeTokens = tokenize(runtimeId);
-  const ownerHandleTokens = tokenize(ownerHandle);
-  let score = 0;
-  let rankTier = Number.POSITIVE_INFINITY;
-
-  const setMatch = (tier: number, boost: number) => {
-    score += boost;
-    rankTier = Math.min(rankTier, tier);
-  };
-
-  if (normalized === needle) setMatch(0, 200);
-  else if (normalized.startsWith(needle)) setMatch(1, 120);
-  else if (normalized.includes(needle)) setMatch(1, 80);
-
-  if (display === needle) setMatch(0, 150);
-  else if (display.startsWith(needle)) setMatch(1, 70);
-  else if (display.includes(needle)) setMatch(1, 40);
-
-  if (runtimeId === needle) setMatch(0, 180);
-  else if (runtimeId.startsWith(needle)) setMatch(1, 90);
-  else if (runtimeId.includes(needle)) setMatch(1, 45);
-
-  if (ownerHandle === needle || `@${ownerHandle}` === needle) setMatch(1, 60);
-  else if (ownerHandle.startsWith(needle) || `@${ownerHandle}`.startsWith(needle)) setMatch(1, 35);
-  else if (ownerHandle.includes(needle)) setMatch(1, 20);
-
-  if (
-    matchesAllTokens(
-      queryTokens,
-      [...nameTokens, ...displayTokens, ...runtimeTokens, ...ownerHandleTokens],
-      (a, b) => a === b,
-    )
-  ) {
-    setMatch(1, 65);
-  } else if (
-    matchesAllTokens(
-      queryTokens,
-      [...nameTokens, ...displayTokens, ...runtimeTokens, ...ownerHandleTokens],
-      (a, b) => a.startsWith(b),
-    )
-  ) {
-    setMatch(1, 35);
-  }
-
-  const taxonomyQuery = normalizeCatalogTopic(queryText);
-  const categories = (digest.pluginCategoryTags ?? []).filter(
-    (category) => category !== INTERNAL_UNCATEGORIZED_CATEGORY,
+  return matchCatalogText(
+    {
+      name: digest.normalizedName,
+      displayName: digest.displayName,
+      runtimeId: digest.runtimeId,
+      ownerHandle: digest.ownerHandle,
+      categories: digest.pluginCategoryTags,
+      topics: digest.topics,
+      summary: digest.summary,
+    },
+    queryText,
   );
-  const topicSlugs = getCatalogTopicSlugs(digest.topics);
-  if (taxonomyQuery && (categories.includes(taxonomyQuery) || topicSlugs.includes(taxonomyQuery))) {
-    setMatch(2, 25);
-  }
-  if (
-    matchesExploratoryTokenPrefixes(
-      queryTokens,
-      [...categories, ...(digest.topics ?? [])],
-      EXPLORATORY_SEARCH_MIN_TOKEN_LENGTH,
-    )
-  ) {
-    setMatch(2, 20);
-  }
-
-  if (
-    matchesExploratoryTokenPrefixes(
-      queryTokens,
-      [digest.summary],
-      EXPLORATORY_SEARCH_MIN_TOKEN_LENGTH,
-    )
-  ) {
-    setMatch(3, 20);
-  }
-  if (!Number.isFinite(rankTier)) return null;
-  return { rankTier, score };
 }
 
 function packageTrustSignals(pkg: {
@@ -1822,45 +1702,31 @@ function buildPackagePluginCategoryDigestQuery(
   const isOfficial = args.isOfficial;
   const digests = ctx.db.query("packagePluginCategorySearchDigest");
   if (args.sort === "installs" || args.sort === "recommended") {
+    const scoreSort = args.sort === "installs" ? "installs" : "recommended_score";
     if (family && typeof isOfficial === "boolean") {
-      return digests.withIndex(
-        args.sort === "installs"
-          ? "by_active_family_official_category_installs"
-          : "by_active_family_official_category_recommended_score",
-        (q) =>
-          q
-            .eq("softDeletedAt", undefined)
-            .eq("family", family)
-            .eq("isOfficial", isOfficial)
-            .eq("pluginCategory", args.category),
+      return digests.withIndex(`by_active_family_official_category_${scoreSort}`, (q) =>
+        q
+          .eq("softDeletedAt", undefined)
+          .eq("family", family)
+          .eq("isOfficial", isOfficial)
+          .eq("pluginCategory", args.category),
       );
     }
     if (family) {
-      return digests.withIndex(
-        args.sort === "installs"
-          ? "by_active_family_category_installs"
-          : "by_active_family_category_recommended_score",
-        (q) =>
-          q.eq("softDeletedAt", undefined).eq("family", family).eq("pluginCategory", args.category),
+      return digests.withIndex(`by_active_family_category_${scoreSort}`, (q) =>
+        q.eq("softDeletedAt", undefined).eq("family", family).eq("pluginCategory", args.category),
       );
     }
     if (typeof isOfficial === "boolean") {
-      return digests.withIndex(
-        args.sort === "installs"
-          ? "by_active_official_category_installs"
-          : "by_active_official_category_recommended_score",
-        (q) =>
-          q
-            .eq("softDeletedAt", undefined)
-            .eq("isOfficial", isOfficial)
-            .eq("pluginCategory", args.category),
+      return digests.withIndex(`by_active_official_category_${scoreSort}`, (q) =>
+        q
+          .eq("softDeletedAt", undefined)
+          .eq("isOfficial", isOfficial)
+          .eq("pluginCategory", args.category),
       );
     }
-    return digests.withIndex(
-      args.sort === "installs"
-        ? "by_active_category_installs"
-        : "by_active_category_recommended_score",
-      (q) => q.eq("softDeletedAt", undefined).eq("pluginCategory", args.category),
+    return digests.withIndex(`by_active_category_${scoreSort}`, (q) =>
+      q.eq("softDeletedAt", undefined).eq("pluginCategory", args.category),
     );
   }
   const sort = args.sort === "downloads" ? "downloads" : "updated";
@@ -1938,26 +1804,18 @@ function buildPackageTopicDigestQuery(
   const channel = args.channel;
   const isOfficial = args.isOfficial;
   const digests = ctx.db.query("packageTopicSearchDigest");
-  if (args.sort === "installs") {
+  if (args.sort === "installs" || args.sort === "recommended") {
+    const scoreSort = args.sort === "installs" ? "installs" : "recommended_score";
     if (typeof isOfficial === "boolean") {
-      return digests.withIndex("by_active_official_topic_installs", (q) =>
+      return digests.withIndex(`by_active_official_topic_${scoreSort}`, (q) =>
         q.eq("softDeletedAt", undefined).eq("isOfficial", isOfficial).eq("topic", args.topic),
       );
     }
-    return digests.withIndex("by_active_topic_installs", (q) =>
+    return digests.withIndex(`by_active_topic_${scoreSort}`, (q) =>
       q.eq("softDeletedAt", undefined).eq("topic", args.topic),
     );
   }
-  if (args.sort === "recommended") {
-    if (typeof isOfficial === "boolean") {
-      return digests.withIndex("by_active_official_topic_recommended_score", (q) =>
-        q.eq("softDeletedAt", undefined).eq("isOfficial", isOfficial).eq("topic", args.topic),
-      );
-    }
-    return digests.withIndex("by_active_topic_recommended_score", (q) =>
-      q.eq("softDeletedAt", undefined).eq("topic", args.topic),
-    );
-  }
+
   const sort = args.sort === "downloads" ? "downloads" : "updated";
   if (sort === "downloads" && family && channel && typeof isOfficial === "boolean") {
     return digests.withIndex("by_active_family_channel_official_topic_downloads", (q) =>
@@ -2205,13 +2063,32 @@ async function fetchHighlightedPackagePage(
   return [...official, ...community].slice(0, args.numItems);
 }
 
+// Templates share the skill reference grammar: `@publisher/slug` also names a
+// Template stored under the unscoped `slug` and owned by that publisher. An
+// live exact package name always wins, and plugins keep exact-name reads.
+async function getTemplateByPublisherRef(ctx: DbReaderCtx, normalizedName: string) {
+  const ref = /^@([^/]+)\/([^/]+)$/.exec(normalizedName);
+  if (!ref) return null;
+  const pkg = await getPackageByNormalizedName(ctx, ref[2]);
+  if (!pkg || pkg.family !== toStoredPackageFamily("template")) return null;
+  const owner = await getOwnerPublisher(ctx, {
+    ownerPublisherId: pkg.ownerPublisherId,
+    ownerUserId: pkg.ownerUserId,
+  });
+  return normalizePublisherHandle(owner?.handle) === ref[1] ? pkg : null;
+}
+
 async function getReadablePackageByName(
   ctx: DbReaderCtx,
   name: string,
   viewerUserId?: Id<"users">,
 ) {
   const normalizedName = normalizePackageName(name);
-  const pkg = await getPackageByNormalizedName(ctx, normalizedName);
+  const exact = await getPackageByNormalizedName(ctx, normalizedName);
+  const pkg =
+    exact && exact.softDeletedAt === undefined
+      ? exact
+      : await getTemplateByPublisherRef(ctx, normalizedName);
   if (!pkg || pkg.softDeletedAt !== undefined) return null;
   if (pkg.channel === "private" || isPackageBlockedFromPublic(pkg.scanStatus)) {
     const canAccessOwner = await viewerCanAccessPackageOwner(ctx, pkg, viewerUserId);
@@ -2977,6 +2854,10 @@ export async function readPackageVersionForViewer(
     package: pkg,
     version: {
       ...toPublicPackageRelease(release, toStoredPackageFamily(pkg.family)),
+      // Keep download authority internal: the public Template projection omits
+      // reviewer notes, but both archive routers must still enforce moderation.
+      manualModeration: release.manualModeration,
+      staticScan: release.staticScan,
       // Internal HTTP handlers need the opaque storage id to stream exact ClawPack bytes.
       ...(release.clawpackStorageId ? { clawpackStorageId: release.clawpackStorageId } : {}),
     },
@@ -3831,83 +3712,6 @@ export const listPluginValidationReportPageInternal = internalQuery({
   },
 });
 
-// The overview replaces fourteen independently paginated category reads with
-// one consistent public snapshot. Larger catalogs explicitly retain the paginated
-// path rather than silently returning a partial popularity ranking.
-export const templateOverviewInternal = internalQuery({
-  args: { limit: v.number() },
-  handler: async (ctx, args) => {
-    const limit = Math.max(1, Math.min(Math.floor(args.limit), 8));
-    const maximumRows = 1000;
-    const [digests, badges] = await Promise.all([
-      ctx.db
-        .query("packageSearchDigest")
-        .withIndex("by_active_family_channel_updated", (q) =>
-          q.eq("softDeletedAt", undefined).eq("family", "claw"),
-        )
-        .order("desc")
-        .take(maximumRows + 1),
-      ctx.db
-        .query("packageBadges")
-        .withIndex("by_kind_at", (q) => q.eq("kind", "highlighted"))
-        .order("desc")
-        .take(maximumRows + 1),
-    ]);
-    if (digests.length > maximumRows || badges.length > maximumRows) {
-      return { complete: false, featured: [], sections: [] };
-    }
-    const cache = {
-      publishers: new Map<Id<"publishers">, Promise<Doc<"publishers"> | null>>(),
-      officialPublishers: new Map<Id<"publishers">, Promise<boolean>>(),
-    };
-    const candidates = digests.filter((digest) => digestMatchesFilters(digest, {}));
-    // Each projection may open several independent reads. Bound both phases well
-    // below Convex's concurrent-I/O ceiling even at the full 1,000-row cap.
-    const visible: PackageDigestLike[] = [];
-    const items: PublicPackageListItem[] = [];
-    const batchSize = 16;
-    for (let offset = 0; offset < candidates.length; offset += batchSize) {
-      const batch = candidates.slice(offset, offset + batchSize);
-      const available = await Promise.all(
-        batch.map((digest) => isTemplateCatalogPublisherAvailable(ctx, digest, cache.publishers)),
-      );
-      const selected = batch.filter((_, index) => available[index]);
-      visible.push(...selected);
-      items.push(
-        ...(await Promise.all(
-          selected.map((digest) => toPublicPackageListItem(ctx, digest, undefined, cache)),
-        )),
-      );
-    }
-    const byId = new Map(
-      visible.map((digest, index) => [String(digest.packageId), { digest, item: items[index] }]),
-    );
-    const featured: PublicPackageListItem[] = [];
-    for (const badge of badges) {
-      const entry = byId.get(String(badge.packageId));
-      if (
-        !entry ||
-        getPluginDiscoveryExclusion(entry.digest.categories) ||
-        !isEnglishPluginListing(entry.digest)
-      )
-        continue;
-      featured.push({ ...entry.item, featuredAt: badge.at });
-      if (featured.length >= limit) break;
-    }
-    const ranked = [...items].sort(
-      (left, right) =>
-        right.stats.installs - left.stats.installs || left.name.localeCompare(right.name),
-    );
-    const sections = [...TEMPLATE_CATEGORY_DEFINITIONS.map(({ slug }) => slug), "other"]
-      .map((category) => ({
-        category,
-        items: ranked.filter((item) => item.categories?.includes(category)).slice(0, limit),
-      }))
-      .filter((section) => section.items.length > 0);
-    return { complete: true, featured, sections };
-  },
-});
-
 export const listPageForViewerInternal = internalQuery({
   args: {
     family: v.optional(
@@ -3947,38 +3751,11 @@ export const listPageForViewerInternal = internalQuery({
   },
 });
 
-export const listPluginDiscoveryCategoryInternal = internalQuery({
-  args: {
-    category: v.string(),
-    family: v.optional(v.union(v.literal("code-plugin"), v.literal("bundle-plugin"))),
-    channel: v.optional(
-      v.union(v.literal("official"), v.literal("community"), v.literal("private")),
-    ),
-    isOfficial: v.optional(v.boolean()),
-    topic: v.optional(v.string()),
-    excludedScanStatuses: v.optional(v.array(packageListScanStatusValidator)),
-    paginationOpts: paginationOptsValidator,
-  },
-  handler: async (ctx, args) => {
-    if (!isPluginCategorySlug(args.category) || args.category === "other")
-      return { page: [], isDone: true, continueCursor: "" };
-    return await listCuratedPluginCategoryPage(ctx, { ...args, category: args.category });
-  },
-});
-
-export const listPluginOverviewCategoryInternal = internalQuery({
-  args: {
-    category: v.string(),
-    numItems: v.number(),
-  },
-  handler: async (ctx, args) => {
-    if (!isPluginCategorySlug(args.category)) return [];
-    return await listPluginOverviewCategory(ctx, {
-      category: args.category,
-      numItems: args.numItems,
-    });
-  },
-});
+// Preserve the publishing-module paths while sharing the lightweight read queries.
+export {
+  listPluginDiscoveryCategoryInternal,
+  listPluginOverviewCategoryInternal,
+} from "./publicPluginDiscovery";
 
 export const countPublicPluginsInternal = internalQuery({
   args: {},
@@ -5557,17 +5334,8 @@ async function softDeletePackageDoc(
         packagePatch.softDeletedAt = now;
         packagePatch.softDeletedReason = params.reason;
       }
-      const nextPackage: Doc<"packages"> = { ...pkg, ...packagePatch };
+
       await ctx.db.patch(pkg._id, packagePatch);
-      const deleteOwner = await getOwnerPublisher(ctx, {
-        ownerPublisherId: pkg.ownerPublisherId,
-        ownerUserId: pkg.ownerUserId,
-      });
-      await upsertPackageSearchDigest(ctx, {
-        ...extractPackageDigestFields(nextPackage),
-        ownerHandle: deleteOwner?.handle ?? "",
-        ownerKind: deleteOwner?.kind,
-      });
     }
     return {
       ok: true as const,
@@ -5591,17 +5359,9 @@ async function softDeletePackageDoc(
     softDeletedByRole: params.actorRole ?? "user",
     updatedAt: now,
   };
-  const nextPackage: Doc<"packages"> = { ...pkg, ...packagePatch };
+
   await ctx.db.patch(pkg._id, packagePatch);
-  const deleteOwner = await getOwnerPublisher(ctx, {
-    ownerPublisherId: pkg.ownerPublisherId,
-    ownerUserId: pkg.ownerUserId,
-  });
-  await upsertPackageSearchDigest(ctx, {
-    ...extractPackageDigestFields(nextPackage),
-    ownerHandle: deleteOwner?.handle ?? "",
-    ownerKind: deleteOwner?.kind,
-  });
+
   for (const releaseId of deletedReleaseIds) {
     await ctx.db.patch(releaseId, { softDeletedAt: now });
   }
@@ -6232,17 +5992,8 @@ export const applyBanToOwnedPackagesBatchInternal = internalMutation({
             softDeletedByRole: args.deletedByRole,
             updatedAt: args.bannedAt,
           };
-          const nextPackage: Doc<"packages"> = { ...pkg, ...packagePatch };
+
           await ctx.db.patch(pkg._id, packagePatch);
-          const ownerPublisher = await getOwnerPublisher(ctx, {
-            ownerPublisherId: pkg.ownerPublisherId,
-            ownerUserId: pkg.ownerUserId,
-          });
-          await upsertPackageSearchDigest(ctx, {
-            ...extractPackageDigestFields(nextPackage),
-            ownerHandle: ownerPublisher?.handle ?? "",
-            ownerKind: ownerPublisher?.kind,
-          });
         }
         continue;
       }
@@ -6466,31 +6217,40 @@ export const applyPublisherDeletionToOwnedPackagesBatchInternal = internalMutati
   },
 });
 
+async function requirePackageManagementByName(
+  ctx: MutationCtx,
+  args: { userId: Id<"users">; name: string },
+) {
+  const user = await ctx.db.get(args.userId);
+  if (!user || user.deletedAt || user.deactivatedAt) throw new Error("User not found");
+
+  const normalizedName = normalizePackageName(args.name);
+  if (!normalizedName) throw new Error("Package name required");
+
+  const pkg = await getPackageByNormalizedName(ctx, normalizedName);
+  if (!pkg) throw new Error("Package not found");
+
+  if (user.role === "moderator" || user.role === "admin") {
+    // Moderators can manage packages outside their own publisher memberships.
+  } else {
+    await assertCanManageOwnedResource(ctx, {
+      actor: user,
+      ownerUserId: pkg.ownerUserId,
+      ownerPublisherId: pkg.ownerPublisherId,
+      allowedPublisherRoles: ["admin"],
+    });
+  }
+
+  return { user, pkg };
+}
+
 export const softDeletePackageInternal = internalMutation({
   args: {
     userId: v.id("users"),
     name: v.string(),
   },
   handler: async (ctx, args) => {
-    const user = await ctx.db.get(args.userId);
-    if (!user || user.deletedAt || user.deactivatedAt) throw new Error("User not found");
-
-    const normalizedName = normalizePackageName(args.name);
-    if (!normalizedName) throw new Error("Package name required");
-
-    const pkg = await getPackageByNormalizedName(ctx, normalizedName);
-    if (!pkg) throw new Error("Package not found");
-
-    if (user.role === "moderator" || user.role === "admin") {
-      // Moderators can manage packages outside their own publisher memberships.
-    } else {
-      await assertCanManageOwnedResource(ctx, {
-        actor: user,
-        ownerUserId: pkg.ownerUserId,
-        ownerPublisherId: pkg.ownerPublisherId,
-        allowedPublisherRoles: ["admin"],
-      });
-    }
+    const { user, pkg } = await requirePackageManagementByName(ctx, args);
 
     return await softDeletePackageDoc(ctx, pkg, {
       actorUserId: user._id,
@@ -6506,25 +6266,7 @@ export const restorePackageInternal = internalMutation({
     name: v.string(),
   },
   handler: async (ctx, args) => {
-    const user = await ctx.db.get(args.userId);
-    if (!user || user.deletedAt || user.deactivatedAt) throw new Error("User not found");
-
-    const normalizedName = normalizePackageName(args.name);
-    if (!normalizedName) throw new Error("Package name required");
-
-    const pkg = await getPackageByNormalizedName(ctx, normalizedName);
-    if (!pkg) throw new Error("Package not found");
-
-    if (user.role === "moderator" || user.role === "admin") {
-      // Moderators can manage packages outside their own publisher memberships.
-    } else {
-      await assertCanManageOwnedResource(ctx, {
-        actor: user,
-        ownerUserId: pkg.ownerUserId,
-        ownerPublisherId: pkg.ownerPublisherId,
-        allowedPublisherRoles: ["admin"],
-      });
-    }
+    const { user, pkg } = await requirePackageManagementByName(ctx, args);
 
     return await restorePackageDoc(ctx, pkg, {
       actorUserId: user._id,
@@ -6679,20 +6421,8 @@ export async function deleteOwnedPackageReleaseForActor(
       tags: nextTags,
       updatedAt: now,
     };
-    const nextPackage: Doc<"packages"> = {
-      ...pkg,
-      ...packagePatch,
-    };
+
     await ctx.db.patch(pkg._id, packagePatch);
-    const owner = await getOwnerPublisher(ctx, {
-      ownerPublisherId: pkg.ownerPublisherId,
-      ownerUserId: pkg.ownerUserId,
-    });
-    await upsertPackageSearchDigest(ctx, {
-      ...extractPackageDigestFields(nextPackage),
-      ownerHandle: owner?.handle ?? "",
-      ownerKind: owner?.kind,
-    });
   }
 
   await ctx.db.insert("auditLogs", {
@@ -8326,6 +8056,14 @@ async function publishPackageImpl(
   rawPayload: unknown,
   options: PackagePublishOptions = {},
 ) {
+  // Only publication validates with the schema library. Loading it here keeps every other
+  // function in this module, including public package reads, from evaluating it.
+  const {
+    ServerPackagePublishRequestSchema,
+    parseArk,
+    templateBundledMetadataPaths,
+    validateTemplatePackageContents,
+  } = await import("clawhub-schema");
   const payload = parseArk<ServerPackagePublishRequest>(
     ServerPackagePublishRequestSchema,
     rawPayload,
@@ -8622,6 +8360,19 @@ async function publishPackageImpl(
   const templateTextByPath = new Map<string, string>();
   if (templateManifestEntry) {
     templateTextByPath.set(templateManifestEntry.file.path, templateManifestEntry.text);
+    for (const path of templateBundledMetadataPaths(
+      templateManifestEntry.text,
+      templateManifestEntry.file.path,
+      files.map((file) => file.path),
+    )) {
+      const entry = await readOptionalTextFile(ctx, files, (candidate) => candidate === path, {
+        exactPath: true,
+        maxBytes: 1024 * 1024,
+        label: "Bundled Template metadata",
+        strictUtf8: true,
+      });
+      if (entry) templateTextByPath.set(path, entry.text);
+    }
   }
   if (family === "claw") {
     const bootstrapEntry = await readOptionalTextFile(
@@ -8638,18 +8389,10 @@ async function publishPackageImpl(
     if (bootstrapEntry) {
       templateTextByPath.set(bootstrapEntry.file.path, bootstrapEntry.text);
     }
-    for (const profileFile of files.filter((file) => /^profiles\/.*\.ya?ml$/i.test(file.path))) {
-      const profileText = await readStorageText(ctx, profileFile.storageId, {
-        maxBytes: 256 * 1024,
-        label:
-          profileFile.path === "profiles/openclaw.yml" ? "OpenClaw profile" : "Harness profile",
-        strictUtf8: true,
-      });
-      templateTextByPath.set(profileFile.path, profileText);
-    }
   }
   const templateValidationFiles = files.map((file) => ({
     path: file.path,
+    size: file.size,
     ...(templateTextByPath.has(file.path) ? { text: templateTextByPath.get(file.path) } : {}),
   }));
   const templatePackage =
@@ -8658,12 +8401,6 @@ async function publishPackageImpl(
           packageName: name,
           version,
           packageJson,
-          openClawProfilePolicy:
-            existingPackage &&
-            !hasNoPublishedPackageVersions(existingPackage) &&
-            existingPackage.clawProfilePolicyVersion !== CURRENT_TEMPLATE_PROFILE_POLICY_VERSION
-              ? "publication-compatible"
-              : "current",
           files: templateValidationFiles,
         })
       : null;
@@ -8854,6 +8591,7 @@ async function publishPackageImpl(
     pluginManifestSummary,
     categoryClassification,
     clawManifestSummary: validatedTemplate?.summary,
+    templateInventory: validatedTemplate?.inventory,
     source: effectiveSource,
     trustedPublishTokenId: auth.kind === "github-actions" ? auth.publishToken._id : undefined,
     trustedPublishInventoryDigest: auth.kind === "github-actions" ? inventoryDigest : undefined,
@@ -9777,10 +9515,6 @@ async function patchPackageOwnerWithAudit(
   }
 
   await ctx.db.patch(args.pkg._id, nextPackageFields);
-  await upsertPackageSearchDigest(ctx, {
-    ...extractPackageDigestFields(args.pkg),
-    ...nextPackageFields,
-  });
 
   await ctx.db.insert("auditLogs", {
     actorUserId: args.actorUserId,
@@ -10024,10 +9758,7 @@ export const repairPackageIdentityInternal = internalMutation({
     }
 
     await ctx.db.patch(pkg._id, patch);
-    await upsertPackageSearchDigest(ctx, {
-      ...extractPackageDigestFields(pkg),
-      ...patch,
-    });
+
     await ctx.db.insert("auditLogs", {
       actorUserId: args.actorUserId,
       action: "package.identity.repair",
@@ -10102,15 +9833,7 @@ export const setPackageCatalogMetadata = mutation({
       inferredTopicInputHash: nextPackage.inferredTopicInputHash,
       updatedAt: now,
     });
-    const owner = await getOwnerPublisher(ctx, {
-      ownerPublisherId: nextPackage.ownerPublisherId,
-      ownerUserId: nextPackage.ownerUserId,
-    });
-    await upsertPackageSearchDigest(ctx, {
-      ...extractPackageDigestFields(nextPackage),
-      ownerHandle: owner?.handle ?? "",
-      ownerKind: owner?.kind,
-    });
+
     await ctx.db.insert("auditLogs", {
       actorUserId: user._id,
       action: "package.catalog_metadata.set",
@@ -11472,22 +11195,7 @@ export const insertReleaseInternal = internalMutation({
     actorUserId: v.id("users"),
     ownerUserId: v.id("users"),
     ownerPublisherId: v.optional(v.id("publishers")),
-    publishActor: v.optional(
-      v.union(
-        v.object({
-          kind: v.literal("user"),
-          userId: v.id("users"),
-        }),
-        v.object({
-          kind: v.literal("github-actions"),
-          repository: v.string(),
-          workflow: v.string(),
-          runId: v.string(),
-          runAttempt: v.string(),
-          sha: v.string(),
-        }),
-      ),
-    ),
+    publishActor: packagePublishActorValidator,
     name: v.string(),
     displayName: v.string(),
     family: v.union(
@@ -11537,6 +11245,7 @@ export const insertReleaseInternal = internalMutation({
     pluginManifestSummary: v.optional(v.any()),
     categoryClassification: v.optional(pluginCategoryClassificationValidator),
     clawManifestSummary: v.optional(v.any()),
+    templateInventory: packageTemplateInventoryValidator,
     source: v.optional(v.any()),
     trustedPublishTokenId: v.optional(v.id("packagePublishTokens")),
     trustedPublishInventoryDigest: v.optional(v.string()),
@@ -11869,6 +11578,7 @@ export const insertReleaseInternal = internalMutation({
       pluginManifestSummary: args.pluginManifestSummary,
       categoryClassification: args.categoryClassification,
       clawManifestSummary: args.clawManifestSummary,
+      templateInventory: args.templateInventory,
       compatibility: args.compatibility,
       runtimeId: args.runtimeId,
       sourceRepo: args.sourceRepo,
@@ -12006,17 +11716,8 @@ async function quarantineMaliciousNonLatestPackageRelease(
       tags: nextTags,
       updatedAt: now,
     };
-    const nextPackage: Doc<"packages"> = { ...pkg, ...packagePatch };
+
     await ctx.db.patch(pkg._id, packagePatch);
-    const owner = await getOwnerPublisher(ctx, {
-      ownerPublisherId: pkg.ownerPublisherId,
-      ownerUserId: pkg.ownerUserId,
-    });
-    await upsertPackageSearchDigest(ctx, {
-      ...extractPackageDigestFields(nextPackage),
-      ownerHandle: owner?.handle ?? "",
-      ownerKind: owner?.kind,
-    });
   }
 
   if (ctx.scheduler) {
@@ -12161,26 +11862,11 @@ async function syncLatestPackageVerification(
         verification: nextVerification,
       }
     : pkg.latestVersionSummary;
-  const nextPackage: Doc<"packages"> = {
-    ...pkg,
-    verification: nextVerification,
-    scanStatus,
-    latestVersionSummary: nextLatestVersionSummary,
-  };
 
   await ctx.db.patch(pkg._id, {
     verification: nextVerification,
     scanStatus,
     latestVersionSummary: nextLatestVersionSummary,
-  });
-  const owner = await getOwnerPublisher(ctx, {
-    ownerPublisherId: pkg.ownerPublisherId,
-    ownerUserId: pkg.ownerUserId,
-  });
-  await upsertPackageSearchDigest(ctx, {
-    ...extractPackageDigestFields(nextPackage),
-    ownerHandle: owner?.handle ?? "",
-    ownerKind: owner?.kind,
   });
 }
 
@@ -12351,12 +12037,6 @@ export const backfillLatestPackageScanStatusInternal = internalMutation({
             verification: nextVerification,
           }
         : pkg.latestVersionSummary;
-      const nextPackage: Doc<"packages"> = {
-        ...pkg,
-        verification: nextVerification,
-        scanStatus,
-        latestVersionSummary: nextLatestVersionSummary,
-      };
 
       if (
         pkg.scanStatus !== scanStatus ||
@@ -12370,16 +12050,9 @@ export const backfillLatestPackageScanStatusInternal = internalMutation({
           latestVersionSummary: nextLatestVersionSummary,
         });
         patched++;
+      } else {
+        await syncPackageSearchDigestForPackageId(ctx, pkg._id);
       }
-      const owner = await getOwnerPublisher(ctx, {
-        ownerPublisherId: pkg.ownerPublisherId,
-        ownerUserId: pkg.ownerUserId,
-      });
-      await upsertPackageSearchDigest(ctx, {
-        ...extractPackageDigestFields(nextPackage),
-        ownerHandle: owner?.handle ?? "",
-        ownerKind: owner?.kind,
-      });
     }
 
     if (!isDone) {
@@ -12451,15 +12124,7 @@ export const normalizeOfficialPublisherPackagesInternal = internalMutation({
         channel: nextPackage.channel,
         isOfficial: nextPackage.isOfficial,
       });
-      const owner = await getOwnerPublisher(ctx, {
-        ownerPublisherId: nextPackage.ownerPublisherId,
-        ownerUserId: nextPackage.ownerUserId,
-      });
-      await upsertPackageSearchDigest(ctx, {
-        ...extractPackageDigestFields(nextPackage),
-        ownerHandle: owner?.handle ?? "",
-        ownerKind: owner?.kind,
-      });
+
       patched++;
     }
 

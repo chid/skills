@@ -1,6 +1,7 @@
 /* @vitest-environment node */
 
 import { once } from "node:events";
+import { dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { describe, expect, it, vi } from "vitest";
 import { createHttpClient } from "./http.js";
@@ -120,7 +121,10 @@ describe("bun http client", () => {
     const [, getArgs] = spawnImpl.mock.calls[0] as [string, string[]];
     expect(getArgs).toContain("GET");
     expect(getArgs).toContain("https://registry.example/v1/ping");
-    expect(getArgs).toContain("Authorization: Bearer clh_token");
+    expect(getArgs).toContain("@-");
+    expect(getArgs.join(" ")).not.toContain("clh_token");
+    const getOptions = spawnImpl.mock.calls[0]?.[2] as { input?: string };
+    expect(getOptions.input).toBe("Authorization: Bearer clh_token\n");
 
     const [, postArgs] = spawnImpl.mock.calls[1] as [string, string[]];
     expect(postArgs).toContain("Content-Type: application/json");
@@ -276,9 +280,15 @@ describe("bun http client", () => {
     expect(spawnImpl).toHaveBeenCalledTimes(2);
     expect(mkdtempImpl).toHaveBeenCalledTimes(2);
     expect(rmImpl).toHaveBeenCalledTimes(2);
-    for (const [command, args] of spawnImpl.mock.calls as [string, string[]][]) {
+    for (const [command, args, options] of spawnImpl.mock.calls as [
+      string,
+      string[],
+      { input?: string },
+    ][]) {
       expect(command).toBe("curl");
-      expect(args).toContain("Authorization: Bearer clh_token");
+      expect(args).toContain("@-");
+      expect(args.join(" ")).not.toContain("clh_token");
+      expect(options.input).toBe("Authorization: Bearer clh_token\n");
       const url = new URL(args[args.length - 1]);
       expect(url.pathname).toBe("/custom/path/api/v1/download");
       expect(url.searchParams.get("slug")).toBe("demo+skill");
@@ -292,6 +302,9 @@ describe("bun http client", () => {
       spawnImpl: () => ({ status: 0, stdout: '{"ok":true}\n200', stderr: "" }),
       mkdtempValue: "/tmp/clawhub-upload-abc",
     });
+    // The client stages uploads with node:path, so the staged path uses the
+    // host separator (backslashes on Windows). Derive it the same way.
+    const stagedFilePath = join("/tmp/clawhub-upload-abc", "dist/demo.txt");
 
     const form = new FormData();
     form.append("name", "demo");
@@ -304,7 +317,7 @@ describe("bun http client", () => {
     });
 
     expect(result).toEqual({ ok: true });
-    expect(mkdirImpl).toHaveBeenCalledWith("/tmp/clawhub-upload-abc/dist", { recursive: true });
+    expect(mkdirImpl).toHaveBeenCalledWith(dirname(stagedFilePath), { recursive: true });
     expect(writeFileImpl).toHaveBeenCalled();
     expect(rmImpl).toHaveBeenCalledWith("/tmp/clawhub-upload-abc", {
       recursive: true,
@@ -313,9 +326,7 @@ describe("bun http client", () => {
     const [, args] = spawnImpl.mock.calls[0] as [string, string[]];
     expect(args).toContain("-F");
     expect(args.some((arg) => arg.includes("name=demo"))).toBe(true);
-    expect(args.some((arg) => arg.includes("file=@/tmp/clawhub-upload-abc/dist/demo.txt"))).toBe(
-      true,
-    );
+    expect(args).toContain(`file=@${stagedFilePath};filename=dist/demo.txt`);
     expect(args.slice(args.indexOf("--max-time"), args.indexOf("--max-time") + 2)).toEqual([
       "--max-time",
       "120",
@@ -350,5 +361,44 @@ describe("bun http client", () => {
     expect(args).toContain("@-");
     expect(args.join(" ")).not.toContain("clh_secret");
     expect(options.input).toBe("Authorization: Bearer clh_secret\n");
+  });
+
+  it("keeps form and text bearer tokens out of curl arguments", async () => {
+    const { client, spawnImpl } = createBunClient({
+      spawnImpl: () => ({ status: 0, stdout: '{"ok":true}\n200', stderr: "" }),
+    });
+    const textClient = createBunClient({
+      spawnImpl: () => ({ status: 0, stdout: "hello\n200", stderr: "" }),
+    });
+
+    await client.apiRequestForm("https://registry.example", {
+      method: "POST",
+      path: "/upload",
+      form: new FormData(),
+      token: "clh_form",
+    });
+    await textClient.client.fetchText("https://registry.example", {
+      path: "/v1/readme",
+      token: "clh_text",
+    });
+
+    const formCall = spawnImpl.mock.calls[0] as [string, string[], { input?: string }];
+    expect(formCall[1].join(" ")).not.toContain("clh_form");
+    expect(formCall[2].input).toBe("Authorization: Bearer clh_form\n");
+    const textCall = textClient.spawnImpl.mock.calls[0] as [string, string[], { input?: string }];
+    expect(textCall[1].join(" ")).not.toContain("clh_text");
+    expect(textCall[2].input).toBe("Authorization: Bearer clh_text\n");
+  });
+
+  it("rejects a bearer token that contains a newline before starting curl", async () => {
+    const { client, spawnImpl } = createBunClient();
+    await expect(
+      client.apiRequest("https://registry.example", {
+        method: "GET",
+        path: "/v1/ping",
+        token: "clh_one\nX-Evil: 1",
+      }),
+    ).rejects.toThrow("Invalid API token");
+    expect(spawnImpl).not.toHaveBeenCalled();
   });
 });

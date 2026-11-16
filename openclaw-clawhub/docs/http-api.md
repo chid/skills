@@ -1006,6 +1006,10 @@ field to be absent when querying registries that predate it.
 Notes:
 
 - Skills and Templates can also resolve through this route in the unified catalog.
+- Package read routes also accept a Template's publisher-qualified reference:
+  `@publisher/slug` resolves an unscoped Template `slug` owned by `publisher`
+  when no package has that exact scoped name. The response keeps the stored
+  `package.name`. Plugins resolve by exact name only.
 - Template package metadata may include bounded `templateManifestSummary` and
   `templateProfilePolicyVersion: 1`. The summary exposes identity and resource
   counts, never the full manifest, prompt body, bootstrap, or profile contents.
@@ -1077,6 +1081,14 @@ Notes:
 - `version.llmAnalysis` (ClawScan) and the other supporting scanner analyses are
   included when scan data exists.
 - Private packages return `404` unless the caller can read the owning publisher.
+
+Template responses also expose `templateInventory`, an array of declared
+`{kind, source: "clawhub", ref, version}` references or
+`{kind, source: "bundled", path, name?}` directories for that exact release.
+The package-level inventory describes its current release. Counts in
+`templateManifestSummary.packages` are derived from the same inventory. These are
+declarations, not evidence of local installation; artifact provenance remains in
+`artifact.sha256` and the exact release version.
 
 ### `GET /api/v1/packages/{name}/versions/{version}/publication`
 

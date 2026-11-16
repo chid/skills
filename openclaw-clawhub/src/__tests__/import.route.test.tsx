@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { ConvexError } from "convex/values";
 import type { ReactNode } from "react";
 import { vi } from "vitest";
 import { ImportGitHub } from "../routes/import";
@@ -31,6 +32,28 @@ vi.mock("../lib/useAuthStatus", () => ({
   useAuthStatus: () => useAuthStatusMock(),
 }));
 
+function createRepoCandidate(name: string) {
+  const fullName = `octo/${name}`;
+  return {
+    owner: "octo",
+    name,
+    repoName: name,
+    repoFullName: fullName,
+    fullName,
+    htmlUrl: `https://github.com/${fullName}`,
+    candidatePath: "",
+    skillPath: "SKILL.md",
+    pushedAt: null,
+    updatedAt: null,
+    language: null,
+    fork: false,
+    archived: false,
+    disabled: false,
+    importable: true,
+    unavailableReason: null,
+  };
+}
+
 describe("Import route", () => {
   beforeEach(() => {
     listOwnedRepos.mockReset();
@@ -55,22 +78,12 @@ describe("Import route", () => {
       hasMore: false,
       repos: [
         {
-          owner: "octo",
-          name: "repo",
-          repoName: "repo",
-          repoFullName: "octo/repo",
-          fullName: "octo/repo",
-          htmlUrl: "https://github.com/octo/repo",
+          ...createRepoCandidate("repo"),
           candidatePath: "skill",
           skillPath: "skill/SKILL.md",
           pushedAt: "2026-05-27T00:00:00Z",
           updatedAt: "2026-05-27T00:00:00Z",
           language: "TypeScript",
-          fork: false,
-          archived: false,
-          disabled: false,
-          importable: true,
-          unavailableReason: null,
         },
       ],
     });
@@ -165,44 +178,7 @@ describe("Import route", () => {
       page: 1,
       perPage: 100,
       hasMore: false,
-      repos: [
-        {
-          owner: "octo",
-          name: "gpt-4-a",
-          repoName: "gpt-4-a",
-          repoFullName: "octo/gpt-4-a",
-          fullName: "octo/gpt-4-a",
-          htmlUrl: "https://github.com/octo/gpt-4-a",
-          candidatePath: "",
-          skillPath: "SKILL.md",
-          pushedAt: null,
-          updatedAt: null,
-          language: null,
-          fork: false,
-          archived: false,
-          disabled: false,
-          importable: true,
-          unavailableReason: null,
-        },
-        {
-          owner: "octo",
-          name: "gpt-4-b",
-          repoName: "gpt-4-b",
-          repoFullName: "octo/gpt-4-b",
-          fullName: "octo/gpt-4-b",
-          htmlUrl: "https://github.com/octo/gpt-4-b",
-          candidatePath: "",
-          skillPath: "SKILL.md",
-          pushedAt: null,
-          updatedAt: null,
-          language: null,
-          fork: false,
-          archived: false,
-          disabled: false,
-          importable: true,
-          unavailableReason: null,
-        },
-      ],
+      repos: [createRepoCandidate("gpt-4-a"), createRepoCandidate("gpt-4-b")],
     });
     previewCandidate.mockResolvedValue({
       resolved: {
@@ -251,44 +227,7 @@ describe("Import route", () => {
       page: 1,
       perPage: 100,
       hasMore: false,
-      repos: [
-        {
-          owner: "octo",
-          name: "foo-bar",
-          repoName: "foo-bar",
-          repoFullName: "octo/foo-bar",
-          fullName: "octo/foo-bar",
-          htmlUrl: "https://github.com/octo/foo-bar",
-          candidatePath: "",
-          skillPath: "SKILL.md",
-          pushedAt: null,
-          updatedAt: null,
-          language: null,
-          fork: false,
-          archived: false,
-          disabled: false,
-          importable: true,
-          unavailableReason: null,
-        },
-        {
-          owner: "octo",
-          name: "foo_bar",
-          repoName: "foo_bar",
-          repoFullName: "octo/foo_bar",
-          fullName: "octo/foo_bar",
-          htmlUrl: "https://github.com/octo/foo_bar",
-          candidatePath: "",
-          skillPath: "SKILL.md",
-          pushedAt: null,
-          updatedAt: null,
-          language: null,
-          fork: false,
-          archived: false,
-          disabled: false,
-          importable: true,
-          unavailableReason: null,
-        },
-      ],
+      repos: [createRepoCandidate("foo-bar"), createRepoCandidate("foo_bar")],
     });
     previewCandidate.mockImplementation((args: { url: string }) =>
       Promise.resolve({
@@ -347,52 +286,14 @@ describe("Import route", () => {
         page: 1,
         perPage: 100,
         hasMore: true,
-        repos: [
-          {
-            owner: "octo",
-            name: "bounded-skill",
-            repoName: "bounded-skill",
-            repoFullName: "octo/bounded-skill",
-            fullName: "octo/bounded-skill",
-            htmlUrl: "https://github.com/octo/bounded-skill",
-            candidatePath: "",
-            skillPath: "SKILL.md",
-            pushedAt: null,
-            updatedAt: null,
-            language: null,
-            fork: false,
-            archived: false,
-            disabled: false,
-            importable: true,
-            unavailableReason: null,
-          },
-        ],
+        repos: [createRepoCandidate("bounded-skill")],
       })
       .mockResolvedValueOnce({
         account: { login: "me", avatarUrl: null },
         page: 2,
         perPage: 100,
         hasMore: false,
-        repos: [
-          {
-            owner: "octo",
-            name: "later-skill",
-            repoName: "later-skill",
-            repoFullName: "octo/later-skill",
-            fullName: "octo/later-skill",
-            htmlUrl: "https://github.com/octo/later-skill",
-            candidatePath: "",
-            skillPath: "SKILL.md",
-            pushedAt: null,
-            updatedAt: null,
-            language: null,
-            fork: false,
-            archived: false,
-            disabled: false,
-            importable: true,
-            unavailableReason: null,
-          },
-        ],
+        repos: [createRepoCandidate("later-skill")],
       });
 
     render(<ImportGitHub />);
@@ -421,52 +322,14 @@ describe("Import route", () => {
         page: 1,
         perPage: 100,
         hasMore: true,
-        repos: [
-          {
-            owner: "octo",
-            name: "first-skill",
-            repoName: "first-skill",
-            repoFullName: "octo/first-skill",
-            fullName: "octo/first-skill",
-            htmlUrl: "https://github.com/octo/first-skill",
-            candidatePath: "",
-            skillPath: "SKILL.md",
-            pushedAt: null,
-            updatedAt: null,
-            language: null,
-            fork: false,
-            archived: false,
-            disabled: false,
-            importable: true,
-            unavailableReason: null,
-          },
-        ],
+        repos: [createRepoCandidate("first-skill")],
       })
       .mockResolvedValueOnce({
         account: { login: "me", avatarUrl: null },
         page: 1,
         perPage: 100,
         hasMore: false,
-        repos: [
-          {
-            owner: "octo",
-            name: "later-skill",
-            repoName: "later-skill",
-            repoFullName: "octo/later-skill",
-            fullName: "octo/later-skill",
-            htmlUrl: "https://github.com/octo/later-skill",
-            candidatePath: "",
-            skillPath: "SKILL.md",
-            pushedAt: null,
-            updatedAt: null,
-            language: null,
-            fork: false,
-            archived: false,
-            disabled: false,
-            importable: true,
-            unavailableReason: null,
-          },
-        ],
+        repos: [createRepoCandidate("later-skill")],
       });
 
     render(<ImportGitHub />);
@@ -553,6 +416,50 @@ describe("Import route", () => {
 
     expect(await screen.findByText(/GitHub tree is too large/i)).toBeTruthy();
     expect(screen.queryByText(/Setting up your skills/i)).toBeNull();
+    expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /review selected/i }));
+    expect(await screen.findByDisplayValue("taken-skill")).toBeTruthy();
+    expect(previewCandidate).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps edited metadata, file selection, and license consent for an inline publish retry", async () => {
+    const safeMessage =
+      "GitHub API rate limit exceeded. Wait a few minutes, then try again; your selections are kept.";
+    importSkill.mockRejectedValueOnce(new ConvexError(safeMessage));
+    importSkill.mockResolvedValueOnce({ slug: "edited-skill" });
+    useQueriesMock.mockImplementation((queries: Record<string, unknown>) =>
+      Object.fromEntries(Object.keys(queries).map((key) => [key, { available: true }])),
+    );
+    const preview = await previewCandidate();
+    previewCandidate.mockResolvedValue({
+      ...preview,
+      files: [...preview.files, { path: "skill/extra.md", size: 80, defaultSelected: false }],
+    });
+    previewCandidate.mockClear();
+    render(<ImportGitHub />);
+    await screen.findByRole("checkbox");
+    fireEvent.click(screen.getByRole("button", { name: /review selected/i }));
+    await screen.findByDisplayValue("taken-skill");
+    fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Edited Skill" } });
+    fireEvent.change(screen.getByLabelText("Slug"), { target: { value: "edited-skill" } });
+    fireEvent.click(screen.getByRole("button", { name: /1 file selected/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Select all$/i }));
+    fireEvent.click(screen.getByLabelText(/I have the rights/i));
+    fireEvent.click(screen.getByRole("button", { name: /publish selected/i }));
+    expect(await screen.findByText(safeMessage)).toBeTruthy();
+    expect((screen.getByLabelText("Slug") as HTMLInputElement).value).toBe("edited-skill");
+    expect((screen.getByLabelText(/I have the rights/i) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /publish selected/i }));
+    await waitFor(() => expect(importSkill).toHaveBeenCalledTimes(2));
+    expect(importSkill.mock.calls[1]?.[0]).toEqual(importSkill.mock.calls[0]?.[0]);
+    expect(importSkill.mock.calls[1]?.[0]).toMatchObject({
+      slug: "edited-skill",
+      displayName: "Edited Skill",
+      ownerHandle: "me",
+      selectedPaths: ["skill/SKILL.md", "skill/extra.md"],
+      acceptLicenseTerms: true,
+    });
+    expect(previewCandidate).toHaveBeenCalledTimes(1);
   });
 
   it("checks and publishes imported skills in the authenticated user's owner namespace", async () => {

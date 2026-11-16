@@ -22,7 +22,7 @@ describe("Template feed OpenClaw contract workflow", () => {
     const job = workflow.jobs["templates-openclaw-contract"];
     expect(job?.env).toMatchObject({
       OPENCLAW_CONTRACT_REPOSITORY: "openclaw/openclaw",
-      OPENCLAW_CONTRACT_SHA: "522e31dbe8c5012914400d71664e9dc1343db0d2",
+      OPENCLAW_CONTRACT_SHA: "194b7bea3730b2876e2d43c633347157da637c53",
     });
     expect(job?.steps).toContainEqual(
       expect.objectContaining({

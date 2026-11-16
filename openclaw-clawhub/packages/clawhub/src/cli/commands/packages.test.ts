@@ -1,9 +1,10 @@
 /* @vitest-environment node */
 
+import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join, sep } from "node:path";
 import { zipSync } from "fflate";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -42,6 +43,10 @@ vi.mock("../registry.js", () => registryMocks.moduleFactory());
 vi.mock("../authToken.js", () => authTokenMocks.moduleFactory());
 vi.mock("../ui.js", () => uiMocks.moduleFactory());
 vi.mock("@openclaw/plugin-inspector", () => inspectorMocks);
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+});
 
 const {
   cmdDeletePackage,
@@ -52,6 +57,7 @@ const {
   cmdInspectPackage,
   cmdPackageModerationStatus,
   cmdPackageMigrationStatus,
+  cmdPackagePublication,
   cmdPackageReadiness,
   cmdPackPackage,
   cmdPublishPackage,
@@ -152,23 +158,27 @@ async function writeDeclaredDistEntry(folder: string) {
   await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
 }
 
+async function writeCodePluginMetadata(
+  folder: string,
+  packageFields: Record<string, unknown>,
+  manifest: Record<string, unknown>,
+) {
+  await writeFile(join(folder, "package.json"), makeCodePluginPackageJson(packageFields), "utf8");
+  await writeFile(join(folder, "openclaw.plugin.json"), JSON.stringify(manifest), "utf8");
+}
+
 async function createCodePluginFixture(workdir: string, folderName: string, packageName: string) {
   const folder = join(workdir, folderName);
   await mkdir(join(folder, "dist"), { recursive: true });
-  await writeFile(
-    join(folder, "package.json"),
-    makeCodePluginPackageJson({
+  await writeCodePluginMetadata(
+    folder,
+    {
       name: packageName,
       displayName: "Wait Test Plugin",
       version: "1.0.0",
       files: ["dist", "openclaw.plugin.json"],
-    }),
-    "utf8",
-  );
-  await writeFile(
-    join(folder, "openclaw.plugin.json"),
-    JSON.stringify({ id: `${folderName}.plugin` }),
-    "utf8",
+    },
+    { id: `${folderName}.plugin` },
   );
   await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
   return folder;
@@ -1204,6 +1214,182 @@ describe("package commands", () => {
     expect(mockLog).toHaveBeenCalledWith("Next cursor: cursor-1");
   });
 
+  it("prints exact package publication state", async () => {
+    httpMocks.apiRequest.mockResolvedValueOnce({
+      name: "@scope/demo",
+      version: "1.2.3",
+      state: "pending",
+      stage: "checks",
+      attemptId: "attempt-1",
+    });
+
+    await cmdPackagePublication(makeOpts(), "@scope/demo", { version: "1.2.3" });
+
+    expect(httpMocks.apiRequest).toHaveBeenCalledWith(
+      "https://clawhub.ai",
+      {
+        method: "GET",
+        path: "/api/v1/packages/%40scope%2Fdemo/versions/1.2.3/publication",
+        token: undefined,
+      },
+      undefined,
+    );
+    expect(mockLog).toHaveBeenCalledWith("@scope/demo@1.2.3");
+    expect(mockLog).toHaveBeenCalledWith("Pending publication checks.");
+    expect(mockLog).toHaveBeenCalledWith(
+      "This version is not public yet. The upload is still recorded.",
+    );
+    expect(mockLog).toHaveBeenCalledWith("Attempt: attempt-1");
+    expect(mockLog.mock.calls.map((call) => String(call[0])).join("\n")).not.toMatch(
+      /scan|report|digest/i,
+    );
+  });
+
+  it("sends the saved token and prints publication json unchanged", async () => {
+    authTokenMocks.getOptionalAuthToken.mockResolvedValueOnce("publisher-token");
+    const body = {
+      name: "demo-plugin",
+      version: "0.1.3",
+      state: "failed" as const,
+      recoverable: true,
+      attemptId: "attempt-2",
+    };
+    httpMocks.apiRequest.mockResolvedValueOnce(body);
+
+    await cmdPackagePublication(makeOpts(), "demo-plugin", { version: "0.1.3", json: true });
+
+    expect(httpMocks.apiRequest).toHaveBeenCalledWith(
+      "https://clawhub.ai",
+      {
+        method: "GET",
+        path: "/api/v1/packages/demo-plugin/versions/0.1.3/publication",
+        token: "publisher-token",
+      },
+      undefined,
+    );
+    expect(JSON.parse(String(mockWrite.mock.calls[0]?.[0] ?? ""))).toEqual(body);
+    expect(mockLog).not.toHaveBeenCalled();
+  });
+
+  it("prints absent and failed publication states", async () => {
+    httpMocks.apiRequest.mockResolvedValueOnce({
+      name: "demo-plugin",
+      version: "0.1.3",
+      state: "absent",
+    });
+    await cmdPackagePublication(makeOpts(), "demo-plugin", { version: "0.1.3" });
+    expect(mockLog).toHaveBeenCalledWith("Not accepted.");
+
+    httpMocks.apiRequest.mockResolvedValueOnce({
+      name: "demo-plugin",
+      version: "0.1.3",
+      state: "failed",
+      recoverable: false,
+    });
+    await cmdPackagePublication(makeOpts(), "demo-plugin", { version: "0.1.3" });
+    expect(mockLog).toHaveBeenCalledWith("Publication failed.");
+    expect(mockLog).toHaveBeenCalledWith("This attempt cannot be recovered.");
+  });
+
+  it("requires an exact version for package publication", async () => {
+    await expect(cmdPackagePublication(makeOpts(), "demo-plugin", {})).rejects.toThrow(
+      "Pass --version",
+    );
+    expect(httpMocks.apiRequest).not.toHaveBeenCalled();
+  });
+
+  it("reports a public version when an older registry returns the version document", async () => {
+    const versionDocument = {
+      package: { name: "demo-plugin", displayName: "Demo", family: "code-plugin" },
+      version: {
+        version: "1.2.3",
+        createdAt: 1,
+        changelog: "",
+        files: [],
+      },
+    };
+    httpMocks.apiRequest
+      .mockResolvedValueOnce(versionDocument)
+      .mockResolvedValueOnce(versionDocument);
+
+    await cmdPackagePublication(makeOpts(), "demo-plugin", { version: "1.2.3", json: true });
+
+    expect(httpMocks.apiRequest).toHaveBeenNthCalledWith(
+      2,
+      "https://clawhub.ai",
+      {
+        method: "GET",
+        path: "/api/v1/packages/demo-plugin/versions/1.2.3",
+        token: undefined,
+      },
+      expect.anything(),
+    );
+    expect(JSON.parse(String(mockWrite.mock.calls[0]?.[0] ?? ""))).toEqual({
+      name: "demo-plugin",
+      version: "1.2.3",
+      state: "published",
+    });
+  });
+
+  it("probes the version endpoint after a legacy publication 404", async () => {
+    httpMocks.apiRequest.mockRejectedValueOnce(
+      Object.assign(new Error("Not found"), { status: 404 }),
+    );
+    httpMocks.apiRequest.mockResolvedValueOnce({
+      package: { name: "demo-plugin", displayName: "Demo", family: "code-plugin" },
+      version: { version: "1.2.3", createdAt: 1, changelog: "", files: [] },
+    });
+
+    await cmdPackagePublication(makeOpts(), "demo-plugin", { version: "1.2.3" });
+
+    expect(mockLog).toHaveBeenCalledWith("Published.");
+    expect(mockLog).toHaveBeenCalledWith("This version is in the public version list.");
+  });
+
+  it("keeps a version-not-found error when the legacy probe also misses", async () => {
+    httpMocks.apiRequest.mockRejectedValueOnce(
+      Object.assign(new Error("Not found"), { status: 404 }),
+    );
+    httpMocks.apiRequest.mockRejectedValueOnce(
+      Object.assign(new Error("Version not found"), { status: 404 }),
+    );
+
+    await expect(
+      cmdPackagePublication(makeOpts(), "demo-plugin", { version: "9.9.9" }),
+    ).rejects.toThrow("Version not found");
+    expect(mockLog).not.toHaveBeenCalledWith("Published.");
+  });
+
+  it("rejects an unknown publication state without probing the version endpoint", async () => {
+    httpMocks.apiRequest.mockResolvedValueOnce({
+      name: "demo-plugin",
+      version: "1.2.3",
+      state: "quarantined",
+    });
+
+    await expect(
+      cmdPackagePublication(makeOpts(), "demo-plugin", { version: "1.2.3" }),
+    ).rejects.toThrow(/API response/);
+    expect(httpMocks.apiRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it("names package recover without treating the current token as sufficient", async () => {
+    httpMocks.apiRequest.mockResolvedValueOnce({
+      name: "demo-plugin",
+      version: "0.1.3",
+      state: "failed",
+      recoverable: true,
+      attemptId: "attempt-2",
+    });
+
+    await cmdPackagePublication(makeOpts(), "demo-plugin", { version: "0.1.3" });
+
+    const text = mockLog.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(text).toContain("An authorized publisher may be able to recover this attempt.");
+    expect(text).toContain('clawhub package recover attempt-2 --manual-override-reason "<reason>"');
+    expect(text).not.toMatch(/current publisher token/i);
+  });
+
   it("prints package readiness checks", async () => {
     httpMocks.apiRequest.mockResolvedValueOnce({
       package: {
@@ -1469,20 +1655,15 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "pending-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "@scope/pending-plugin",
           displayName: "Pending Plugin",
           version: "1.0.0",
           files: ["dist", "openclaw.plugin.json"],
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "pending.plugin" }),
-        "utf8",
+        },
+        { id: "pending.plugin" },
       );
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
 
@@ -1514,20 +1695,15 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "json-pending-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "@scope/json-pending-plugin",
           displayName: "JSON Pending Plugin",
           version: "1.0.0",
           files: ["dist", "openclaw.plugin.json"],
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "json.pending.plugin" }),
-        "utf8",
+        },
+        { id: "json.pending.plugin" },
       );
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
 
@@ -1996,20 +2172,15 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "unknown-status-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "@scope/unknown-status-plugin",
           displayName: "Unknown Status Plugin",
           version: "1.0.0",
           files: ["dist", "openclaw.plugin.json"],
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "unknown.status.plugin" }),
-        "utf8",
+        },
+        { id: "unknown.status.plugin" },
       );
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
       httpMocks.apiRequestForm.mockResolvedValueOnce({
@@ -2037,19 +2208,14 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "clear-topics-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "@scope/clear-topics-plugin",
           version: "1.0.0",
           files: ["dist", "openclaw.plugin.json"],
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "clear.topics.plugin" }),
-        "utf8",
+        },
+        { id: "clear.topics.plugin" },
       );
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
       httpMocks.apiRequestForm.mockResolvedValueOnce({
@@ -2108,19 +2274,14 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "clawhub-github-publish-clh4hR");
       await mkdir(join(folder, "dist"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "@scope/demo-plugin",
           version: "1.0.0",
           files: ["dist", "openclaw.plugin.json", "README.md"],
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
+        },
+        { id: "demo.plugin" },
       );
       await writeFile(
         join(folder, "README.md"),
@@ -2150,20 +2311,15 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "demo-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "@scope/demo-plugin",
           displayName: "Package Display Name",
           version: "1.0.0",
           files: ["dist", "openclaw.plugin.json"],
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin", name: "Manifest Display Name" }),
-        "utf8",
+        },
+        { id: "demo.plugin", name: "Manifest Display Name" },
       );
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
 
@@ -2188,19 +2344,14 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "language-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "@scope/language-plugin",
           version: "1.0.0",
           files: ["dist", "openclaw.plugin.json", "README.md"],
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "language.plugin" }),
-        "utf8",
+        },
+        { id: "language.plugin" },
       );
       await writeFile(join(folder, "README.md"), "# C#\n\nDetails.\n", "utf8");
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
@@ -2227,20 +2378,15 @@ describe("package commands", () => {
     const previousCwd = process.cwd();
     try {
       await mkdir(join(pluginRoot, "dist"), { recursive: true });
-      await writeFile(
-        join(pluginRoot, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        pluginRoot,
+        {
           name: "@scope/cwd-plugin",
           displayName: "Cwd Plugin",
           version: "1.0.0",
           files: ["dist", "openclaw.plugin.json"],
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(pluginRoot, "openclaw.plugin.json"),
-        JSON.stringify({ id: "cwd.plugin", configSchema: { type: "object" } }),
-        "utf8",
+        },
+        { id: "cwd.plugin", configSchema: { type: "object" } },
       );
       await writeFile(join(pluginRoot, "dist", "index.js"), "export const demo = true;\n", "utf8");
 
@@ -2492,20 +2638,15 @@ describe("package commands", () => {
       const folder = join(workdir, "demo-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
       await mkdir(join(workdir, "packs"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "@scope/demo-plugin",
           displayName: "Demo Plugin",
           version: "1.0.0",
           description: "Demo plugin",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
+        },
+        { id: "demo.plugin" },
       );
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
 
@@ -2527,25 +2668,291 @@ describe("package commands", () => {
     }
   });
 
+  it.each(["ENOENT", "EACCES"])("preserves thrown npm packing errors (%s)", async (code) => {
+    const workdir = await makeTmpWorkdir();
+    try {
+      const folder = join(workdir, "demo-plugin");
+      await mkdir(join(folder, "dist"), { recursive: true });
+      await mkdir(join(workdir, "packs"), { recursive: true });
+      await writeCodePluginMetadata(
+        folder,
+        {
+          name: "@scope/demo-plugin",
+          displayName: "Demo Plugin",
+          version: "1.0.0",
+        },
+        { id: "demo.plugin" },
+      );
+      await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
+
+      const spawnError = Object.assign(new Error(`spawnSync npm ${code}`), { code });
+      vi.mocked(spawnSync).mockImplementationOnce(() => ({
+        error: spawnError,
+        status: null,
+        stdout: "",
+        stderr: "",
+        output: [],
+        pid: 0,
+        signal: null,
+      }));
+
+      const packed = cmdPackPackage(makeOpts(workdir), "demo-plugin", { packDestination: "packs" });
+      if (code === "ENOENT") {
+        await expect(packed).rejects.toMatchObject({
+          message: expect.stringContaining("npm was not found on PATH"),
+          cause: spawnError,
+        });
+      } else {
+        await expect(packed).rejects.toBe(spawnError);
+      }
+      expect(uiMocks.fail).not.toHaveBeenCalled();
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
+  it("spawns the installed npm with literal arguments and no shell", async () => {
+    const workdir = await makeTmpWorkdir();
+    try {
+      const folder = join(workdir, "a & b");
+      await mkdir(join(folder, "dist"), { recursive: true });
+      await mkdir(join(workdir, "packs"), { recursive: true });
+      await writeCodePluginMetadata(
+        folder,
+        {
+          name: "@scope/demo-plugin",
+          displayName: "Demo Plugin",
+          version: "1.0.0",
+        },
+        { id: "demo.plugin" },
+      );
+      await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
+
+      vi.mocked(spawnSync).mockClear();
+      vi.mocked(spawnSync).mockImplementationOnce(() => ({
+        status: 1,
+        stdout: "",
+        stderr: "pack failed",
+        output: [],
+        pid: 0,
+        signal: null,
+      }));
+
+      await expect(
+        cmdPackPackage(makeOpts(workdir), "a & b", { packDestination: "packs" }),
+      ).rejects.toThrow(/pack failed/);
+
+      const call = vi.mocked(spawnSync).mock.calls.at(-1);
+      expect(call).toBeTruthy();
+      const [command, args, spawnOptions] = call ?? [];
+      expect(spawnOptions).toMatchObject({ shell: false, cwd: workdir });
+      expect(args).toContain(folder);
+      expect(args).toContain("--ignore-scripts");
+      expect(String(command)).not.toMatch(/cmd\.exe$/i);
+      expect(String(command)).not.toMatch(/npm\.cmd/i);
+      if (process.platform === "win32") {
+        expect(`${command} ${(args ?? []).join(" ")}`).toMatch(/npm-cli\.js|npm\.exe/i);
+      } else {
+        expect(command).toBe("npm");
+        expect(args?.[0]).toBe("pack");
+      }
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
+  describe("Windows npm launcher lookup", () => {
+    const npmCliSegments = ["node_modules", "npm", "bin", "npm-cli.js"];
+
+    async function touch(path: string) {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, "", "utf8");
+    }
+
+    async function makeLauncherFixture() {
+      // The CLI's own directory and the pack workdir differ whenever --workdir,
+      // CLAWHUB_WORKDIR, or the default workspace fallback is in play.
+      const cliCwd = await makeTmpWorkdir();
+      const workdir = await makeTmpWorkdir();
+      const folder = join(workdir, "demo-plugin");
+      await mkdir(join(folder, "dist"), { recursive: true });
+      await mkdir(join(workdir, "packs"), { recursive: true });
+      await writeCodePluginMetadata(
+        folder,
+        {
+          name: "@scope/demo-plugin",
+          displayName: "Demo Plugin",
+          version: "1.0.0",
+        },
+        { id: "demo.plugin" },
+      );
+      await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
+      return { cliCwd, workdir };
+    }
+
+    // Runs the pack command as Windows would see it: PATH set to `path`, the
+    // CLI process in `cliCwd`, and npm (mocked) started in `workdir`.
+    async function packWithWindowsLookup(options: {
+      cliCwd: string;
+      workdir: string;
+      path: string;
+    }) {
+      const platform = Object.getOwnPropertyDescriptor(process, "platform");
+      if (!platform) throw new Error("process.platform is not an own property");
+      const previousCwd = process.cwd();
+      const previousPath = process.env.PATH;
+      vi.mocked(spawnSync).mockClear();
+      vi.mocked(spawnSync).mockImplementation(() => ({
+        status: 1,
+        stdout: "",
+        stderr: "pack failed",
+        output: [],
+        pid: 0,
+        signal: null,
+      }));
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+      process.env.PATH = options.path;
+      process.chdir(options.cliCwd);
+      try {
+        const error = await cmdPackPackage(makeOpts(options.workdir), "demo-plugin", {
+          packDestination: "packs",
+        }).then(
+          () => null,
+          (thrown: unknown) => thrown,
+        );
+        return { error, calls: [...vi.mocked(spawnSync).mock.calls] };
+      } finally {
+        process.chdir(previousCwd);
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+        Object.defineProperty(process, "platform", platform);
+        vi.mocked(spawnSync).mockReset();
+      }
+    }
+
+    async function removeFixture(fixture: { cliCwd: string; workdir: string }) {
+      await rm(fixture.cliCwd, { recursive: true, force: true });
+      await rm(fixture.workdir, { recursive: true, force: true });
+    }
+
+    it("spawns the same absolute launcher it checked for a relative PATH entry", async () => {
+      const fixture = await makeLauncherFixture();
+      try {
+        const { cliCwd, workdir } = fixture;
+        // The same relative entry names a launcher in both directories.
+        await touch(join(cliCwd, "tools", ...npmCliSegments));
+        await touch(join(workdir, "tools", ...npmCliSegments));
+        await touch(join(workdir, "tools", "node.exe"));
+
+        const { error, calls } = await packWithWindowsLookup({ cliCwd, workdir, path: "tools" });
+
+        expect(error).toMatchObject({ message: expect.stringContaining("pack failed") });
+        expect(calls).toHaveLength(1);
+        const [command, args, spawnOptions] = calls[0] ?? [];
+        expect(spawnOptions).toMatchObject({ shell: false, cwd: workdir });
+        expect(args?.[0]).toBe(join(workdir, "tools", ...npmCliSegments));
+        expect(args?.[1]).toBe("pack");
+        expect(command).toBe(join(workdir, "tools", "node.exe"));
+      } finally {
+        await removeFixture(fixture);
+      }
+    });
+
+    it("finds a relative PATH npm.exe that exists only under the pack workdir", async () => {
+      const fixture = await makeLauncherFixture();
+      try {
+        const { cliCwd, workdir } = fixture;
+        await touch(join(workdir, "tools", "npm.exe"));
+
+        const { error, calls } = await packWithWindowsLookup({
+          cliCwd,
+          workdir,
+          path: `.${sep}tools`,
+        });
+
+        expect(error).toMatchObject({ message: expect.stringContaining("pack failed") });
+        expect(calls).toHaveLength(1);
+        const [command, args, spawnOptions] = calls[0] ?? [];
+        expect(spawnOptions).toMatchObject({ shell: false, cwd: workdir });
+        expect(command).toBe(join(workdir, "tools", "npm.exe"));
+        expect(args?.[0]).toBe("pack");
+      } finally {
+        await removeFixture(fixture);
+      }
+    });
+
+    it.each([
+      ["an empty entry", () => ""],
+      ["a dot", () => "."],
+      ["a dot with a separator", () => `.${sep}`],
+      ["a path that climbs back to the workdir", () => `tools${sep}..`],
+      ["the absolute workdir", (workdir: string) => workdir],
+      ["the absolute workdir with a trailing separator", (workdir: string) => `${workdir}${sep}`],
+    ])("never runs a launcher from the pack workdir (PATH is %s)", async (_label, pathFor) => {
+      const fixture = await makeLauncherFixture();
+      try {
+        const { cliCwd, workdir } = fixture;
+        // A launcher sits in the CLI's directory and a planted one in the workdir.
+        for (const dir of [cliCwd, workdir]) {
+          await touch(join(dir, ...npmCliSegments));
+          await touch(join(dir, "npm.exe"));
+        }
+
+        const { error, calls } = await packWithWindowsLookup({
+          cliCwd,
+          workdir,
+          path: pathFor(workdir),
+        });
+
+        expect(calls).toEqual([]);
+        expect(error).toMatchObject({
+          message: expect.stringContaining("npm was not found on PATH"),
+        });
+      } finally {
+        await removeFixture(fixture);
+      }
+    });
+
+    it("skips the pack workdir and uses the next absolute PATH launcher", async () => {
+      const fixture = await makeLauncherFixture();
+      const installDir = await makeTmpWorkdir();
+      try {
+        const { cliCwd, workdir } = fixture;
+        await touch(join(workdir, ...npmCliSegments));
+        await touch(join(installDir, ...npmCliSegments));
+
+        const { error, calls } = await packWithWindowsLookup({
+          cliCwd,
+          workdir,
+          path: [`.${sep}`, installDir].join(delimiter),
+        });
+
+        expect(error).toMatchObject({ message: expect.stringContaining("pack failed") });
+        expect(calls).toHaveLength(1);
+        const [command, args] = calls[0] ?? [];
+        expect(command).toBe(process.execPath);
+        expect(args?.[0]).toBe(join(installDir, ...npmCliSegments));
+      } finally {
+        await removeFixture(fixture);
+        await rm(installDir, { recursive: true, force: true });
+      }
+    });
+  });
+
   it("packs local ClawPacks over the multipart publish upload budget", async () => {
     const workdir = await makeTmpWorkdir();
     try {
       const folder = join(workdir, "demo-heavy-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
       await mkdir(join(workdir, "packs"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "demo-heavy-plugin",
           displayName: "Demo Heavy Plugin",
           version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.heavy.plugin" }),
-        "utf8",
+        },
+        { id: "demo.heavy.plugin" },
       );
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
       await writeFile(join(folder, "dist", "model.bin"), randomBytes(24 * 1024 * 1024));
@@ -2569,20 +2976,15 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "demo-heavy-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "demo-heavy-plugin",
           displayName: "Demo Heavy Plugin",
           version: "1.0.0",
           repository: "https://github.com/openclaw/demo-heavy-plugin.git",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.heavy.plugin" }),
-        "utf8",
+        },
+        { id: "demo.heavy.plugin" },
       );
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
       await writeFile(join(folder, "dist", "model.bin"), randomBytes(24 * 1024 * 1024));
@@ -2782,10 +3184,9 @@ describe("package commands", () => {
             "schemaVersion: 1\nagent:\n  tools:\n    profile: future-profile\n",
         }),
       );
-      httpMocks.apiRequest.mockResolvedValueOnce({ package: null, owner: null });
 
       await expect(cmdPublishPackage(makeOpts(workdir), packName)).rejects.toThrow(
-        "profiles/openclaw.yml.agent.tools.profile: Must name a registered OpenClaw built-in profile.",
+        "profiles/openclaw.yml: Template profiles are no longer supported.",
       );
       expect(httpMocks.apiRequestForm).not.toHaveBeenCalled();
     } finally {
@@ -2793,7 +3194,7 @@ describe("package commands", () => {
     }
   });
 
-  it("preserves a legacy-only profile for a grandfathered Template package", async () => {
+  it("rejects retired profiles even for an existing Template package", async () => {
     const workdir = await makeTmpWorkdir();
     try {
       const packName = "demo-claw-1.0.1.tgz";
@@ -2811,34 +3212,10 @@ describe("package commands", () => {
             "schemaVersion: 1\nagent:\n  tools:\n    profile: future-profile\n",
         }),
       );
-      const packBytes = new Uint8Array(await readFile(join(workdir, packName)));
-      const artifactSha256 = artifactIdentity(packBytes).sha256;
-      httpMocks.apiRequest.mockResolvedValueOnce({
-        package: {
-          name: "demo-claw",
-          displayName: "Demo Template",
-          family: "template",
-        },
-        owner: null,
-      });
-      httpMocks.apiRequestForm.mockResolvedValueOnce({
-        ok: true,
-        packageId: "pkg_claw",
-        releaseId: "rel_claw",
-        artifactSha256,
-      });
-
-      await cmdPublishPackage(makeOpts(workdir), packName);
-
-      expect(httpMocks.apiRequest).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.objectContaining({
-          method: "GET",
-          path: "/api/v1/packages/demo-claw",
-        }),
-        expect.anything(),
+      await expect(cmdPublishPackage(makeOpts(workdir), packName)).rejects.toThrow(
+        "Template profiles are no longer supported",
       );
-      expect(httpMocks.apiRequestForm).toHaveBeenCalledTimes(1);
+      expect(httpMocks.apiRequestForm).not.toHaveBeenCalled();
     } finally {
       await rm(workdir, { recursive: true, force: true });
     }
@@ -2937,19 +3314,14 @@ describe("package commands", () => {
 
       const folder = join(workdir, "demo-plugin");
       await mkdir(folder, { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "@scope/demo-plugin",
           displayName: "Demo Plugin",
           version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
+        },
+        { id: "demo.plugin" },
       );
       await mkdir(join(folder, "dist"), { recursive: true });
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
@@ -3073,19 +3445,14 @@ describe("package commands", () => {
 
       const folder = join(workdir, "demo-plugin");
       await mkdir(folder, { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "demo-plugin",
           displayName: "Demo Plugin",
           version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
+        },
+        { id: "demo.plugin" },
       );
       await writeDeclaredDistEntry(folder);
 
@@ -3120,148 +3487,59 @@ describe("package commands", () => {
     }
   });
 
-  it("falls back to a normal auth token when trusted minting is unavailable", async () => {
+  it.each([
+    {
+      failure: "trusted minting is unavailable",
+      oidcFailure: false,
+      mintError: Object.assign(new Error("Trusted publisher config is not set"), { status: 403 }),
+    },
+    {
+      failure: "trusted minting returns a 400",
+      oidcFailure: false,
+      mintError: Object.assign(new Error("Trusted publishing requires workflow_dispatch"), {
+        status: 400,
+      }),
+    },
+    {
+      failure: "requesting the GitHub OIDC token fails",
+      oidcFailure: true,
+      mintError: undefined,
+    },
+  ])("falls back to a normal auth token when $failure", async ({ oidcFailure, mintError }) => {
     const workdir = await makeTmpWorkdir();
     try {
       process.env.ACTIONS_ID_TOKEN_REQUEST_URL = "https://token.actions.githubusercontent.com/oidc";
       process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = "gh-request-token";
       const fetchMock = vi.fn().mockResolvedValue(
-        new Response(JSON.stringify({ value: "github-oidc-jwt" }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
+        oidcFailure
+          ? new Response("oidc unavailable", {
+              status: 500,
+              statusText: "Internal Server Error",
+            })
+          : new Response(JSON.stringify({ value: "github-oidc-jwt" }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
       );
       vi.stubGlobal("fetch", fetchMock);
 
       const folder = join(workdir, "demo-plugin");
       await mkdir(folder, { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "@scope/demo-plugin",
           displayName: "Demo Plugin",
           version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
+        },
+        { id: "demo.plugin" },
       );
       await writeDeclaredDistEntry(folder);
 
       authTokenMocks.requireAuthToken.mockResolvedValueOnce("fallback-token");
-      httpMocks.apiRequest.mockRejectedValueOnce(
-        Object.assign(new Error("Trusted publisher config is not set"), { status: 403 }),
-      );
-      httpMocks.apiRequestForm.mockResolvedValueOnce({
-        ok: true,
-        packageId: "pkg_1",
-        releaseId: "rel_1",
-      });
-
-      await cmdPublishPackage(makeOpts(workdir), "demo-plugin", {
-        sourceRepo: "openclaw/demo-plugin",
-        sourceCommit: "abc123",
-      });
-
-      const publishArgs = httpMocks.apiRequestForm.mock.calls[0]?.[1] as
-        | { token?: string }
-        | undefined;
-      expect(publishArgs?.token).toBe("fallback-token");
-    } finally {
-      await rm(workdir, { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to a normal auth token when trusted minting returns a 400", async () => {
-    const workdir = await makeTmpWorkdir();
-    try {
-      process.env.ACTIONS_ID_TOKEN_REQUEST_URL = "https://token.actions.githubusercontent.com/oidc";
-      process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = "gh-request-token";
-      const fetchMock = vi.fn().mockResolvedValue(
-        new Response(JSON.stringify({ value: "github-oidc-jwt" }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
-      );
-      vi.stubGlobal("fetch", fetchMock);
-
-      const folder = join(workdir, "demo-plugin");
-      await mkdir(folder, { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
-          name: "@scope/demo-plugin",
-          displayName: "Demo Plugin",
-          version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
-      );
-      await writeDeclaredDistEntry(folder);
-
-      authTokenMocks.requireAuthToken.mockResolvedValueOnce("fallback-token");
-      httpMocks.apiRequest.mockRejectedValueOnce(
-        Object.assign(new Error("Trusted publishing requires workflow_dispatch"), { status: 400 }),
-      );
-      httpMocks.apiRequestForm.mockResolvedValueOnce({
-        ok: true,
-        packageId: "pkg_1",
-        releaseId: "rel_1",
-      });
-
-      await cmdPublishPackage(makeOpts(workdir), "demo-plugin", {
-        sourceRepo: "openclaw/demo-plugin",
-        sourceCommit: "abc123",
-      });
-
-      const publishArgs = httpMocks.apiRequestForm.mock.calls[0]?.[1] as
-        | { token?: string }
-        | undefined;
-      expect(publishArgs?.token).toBe("fallback-token");
-    } finally {
-      await rm(workdir, { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to a normal auth token when requesting the GitHub OIDC token fails", async () => {
-    const workdir = await makeTmpWorkdir();
-    try {
-      process.env.ACTIONS_ID_TOKEN_REQUEST_URL = "https://token.actions.githubusercontent.com/oidc";
-      process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = "gh-request-token";
-      const fetchMock = vi.fn().mockResolvedValue(
-        new Response("oidc unavailable", {
-          status: 500,
-          statusText: "Internal Server Error",
-        }),
-      );
-      vi.stubGlobal("fetch", fetchMock);
-
-      const folder = join(workdir, "demo-plugin");
-      await mkdir(folder, { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
-          name: "@scope/demo-plugin",
-          displayName: "Demo Plugin",
-          version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
-      );
-      await writeDeclaredDistEntry(folder);
-
-      authTokenMocks.requireAuthToken.mockResolvedValueOnce("fallback-token");
+      if (mintError) {
+        httpMocks.apiRequest.mockRejectedValueOnce(mintError);
+      }
       httpMocks.apiRequestForm.mockResolvedValueOnce({
         ok: true,
         packageId: "pkg_1",
@@ -3356,19 +3634,14 @@ describe("package commands", () => {
         const folder = join(workdir, "demo-plugin");
         await mkdir(join(folder, "dist"), { recursive: true });
         await mkdir(join(folder, "skills", "demo"), { recursive: true });
-        await writeFile(
-          join(folder, "package.json"),
-          makeCodePluginPackageJson({
+        await writeCodePluginMetadata(
+          folder,
+          {
             name: "demo-plugin",
             displayName: "Demo Plugin",
             version: "1.0.0",
-          }),
-          "utf8",
-        );
-        await writeFile(
-          join(folder, "openclaw.plugin.json"),
-          JSON.stringify({ id: "demo.plugin" }),
-          "utf8",
+          },
+          { id: "demo.plugin" },
         );
         for (const host of ["codex", "claude", "cursor"]) {
           await mkdir(join(folder, `.${host}-plugin`));
@@ -3428,15 +3701,10 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "demo-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({ name: "demo-plugin", version: "1.0.0" }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
+      await writeCodePluginMetadata(
+        folder,
+        { name: "demo-plugin", version: "1.0.0" },
+        { id: "demo.plugin" },
       );
 
       await expect(cmdPublishPackage(makeOpts(workdir), "demo-plugin", {})).rejects.toThrow(
@@ -3612,24 +3880,6 @@ describe("package commands", () => {
       await mkdir(join(folder, "assets"), { recursive: true });
       await writeFile(join(folder, "BOOTSTRAP.md"), "Ask which repositories to triage.\n", "utf8");
       await writeFile(join(folder, "assets", "triage.schema.json"), "{}\n", "utf8");
-      await writeFile(
-        join(folder, "profiles", "openclaw.yml"),
-        [
-          "schemaVersion: 1",
-          "agent:",
-          "  tools:",
-          "    profile: coding",
-          "    allow: [read]",
-          "    fs:",
-          "      workspaceOnly: true",
-          "  memory:",
-          "    search:",
-          "      enabled: true",
-          "      rememberAcrossConversations: true",
-          "      sources: [memory, sessions]",
-        ].join("\n"),
-        "utf8",
-      );
       await expect(cmdPublishPackage(makeOpts(workdir), "github-triage")).rejects.toThrow(
         "Template publication requires an already-built package tarball (.tgz)",
       );
@@ -3766,19 +4016,14 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "broken-plugin");
       await mkdir(folder, { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "broken-plugin",
           displayName: "Broken Plugin",
           version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "broken.plugin" }),
-        "utf8",
+        },
+        { id: "broken.plugin" },
       );
       await writeDeclaredDistEntry(folder);
 
@@ -3909,19 +4154,14 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "demo-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "@scope/demo-plugin",
           displayName: "Demo Plugin",
           version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
+        },
+        { id: "demo.plugin" },
       );
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
 
@@ -3973,19 +4213,14 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "demo-plugin");
       await mkdir(folder, { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "demo-plugin",
           displayName: "Demo Plugin",
           version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
+        },
+        { id: "demo.plugin" },
       );
       await writeDeclaredDistEntry(folder);
 
@@ -4044,19 +4279,14 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "packages", "demo-plugin");
       await mkdir(folder, { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "demo-plugin",
           displayName: "Demo Plugin",
           version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin", configSchema: { type: "object" } }),
-        "utf8",
+        },
+        { id: "demo.plugin", configSchema: { type: "object" } },
       );
       await writeDeclaredDistEntry(folder);
 
@@ -4197,19 +4427,14 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "demo-plugin");
       await mkdir(join(folder, "dist"), { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "demo-plugin",
           displayName: "Demo Plugin",
           version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
+        },
+        { id: "demo.plugin" },
       );
       await writeFile(join(folder, "dist", "index.js"), "export const demo = true;\n", "utf8");
 
@@ -4252,19 +4477,14 @@ describe("package commands", () => {
     try {
       const folder = join(workdir, "demo-plugin");
       await mkdir(folder, { recursive: true });
-      await writeFile(
-        join(folder, "package.json"),
-        makeCodePluginPackageJson({
+      await writeCodePluginMetadata(
+        folder,
+        {
           name: "demo-plugin",
           displayName: "Demo Plugin",
           version: "1.0.0",
-        }),
-        "utf8",
-      );
-      await writeFile(
-        join(folder, "openclaw.plugin.json"),
-        JSON.stringify({ id: "demo.plugin" }),
-        "utf8",
+        },
+        { id: "demo.plugin" },
       );
 
       runGit(folder, ["init", "-b", "main"]);

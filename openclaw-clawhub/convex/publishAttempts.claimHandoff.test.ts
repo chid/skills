@@ -4,6 +4,7 @@ import { convexTest } from "convex-test";
 import { getFunctionName, type FunctionReference } from "convex/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { processPrePublicationAttempt } from "../scripts/security/run-prepublication-worker";
+import { createPackageSeedDefaults } from "../src/__tests__/helpers/packageSeed";
 import { api, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { ActionCtx } from "./_generated/server";
@@ -106,6 +107,138 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it("keeps a physical Template claim leased through native MCP and judge drain", async () => {
+  vi.stubEnv("SECURITY_SCAN_WORKER_TOKEN", token);
+  const t = convexTest(schema, modules);
+  const fixture = await seed(t, "package");
+  await t.run(async (ctx) => {
+    const attempt = (await ctx.db.get(fixture.attemptId))!;
+    const packageId = await ctx.db.insert("packages", {
+      ...createPackageSeedDefaults(),
+      name: "@fixture/template-lease",
+      normalizedName: "@fixture/template-lease",
+      displayName: "Template lease fixture",
+      ownerUserId: attempt.userId,
+      family: "claw",
+      scanStatus: "pending",
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 0 },
+    });
+    await ctx.db.patch(fixture.attemptId, { packageId });
+  });
+  await t.action(api.publishAttempts.claimPrePublicationChecks, {
+    token,
+    attemptId: fixture.attemptId,
+  });
+  const claimed = (await state(t, fixture.attemptId))!;
+  expect(claimed.checkClaimExpiresAt).toBe(claimed.checkClaimedAt! + 70 * 60_000);
+  vi.setSystemTime(claimed.checkClaimedAt! + 31 * 60_000);
+  await expect(
+    t.action(api.publishAttempts.claimPrePublicationChecks, {
+      token,
+      attemptId: fixture.attemptId,
+    }),
+  ).resolves.toBeNull();
+  expect((await state(t, fixture.attemptId))?.checkClaimId).toBe(claimed.checkClaimId);
+});
+
+describe("failed finalization claim handoff", () => {
+  async function seedFinalization(t: TestBackend, kind: "skill" | "package") {
+    const fixture = await seed(t, kind, true);
+    await t.run((ctx) =>
+      ctx.db.patch(
+        fixture.attemptId,
+        kind === "skill" ? { skillInsertArgs: {}, followup: {} } : { packageInsertArgs: {} },
+      ),
+    );
+    return fixture;
+  }
+
+  const finalizers = {
+    skill: {
+      claim: internal.publishAttempts.claimSkillPublishAttemptForFinalizationInternal,
+      release: internal.publishAttempts.releaseSkillPublishAttemptFinalizationClaimInternal,
+    },
+    package: {
+      claim: internal.publishAttempts.claimPackagePublishAttemptForFinalizationInternal,
+      release: internal.publishAttempts.releasePackagePublishAttemptFinalizationClaimInternal,
+    },
+  };
+
+  it.each(["skill", "package"] as const)(
+    "lets a new worker retry %s finalization immediately after failure",
+    async (kind) => {
+      vi.stubEnv("SECURITY_SCAN_WORKER_TOKEN", token);
+      const t = convexTest(schema, modules);
+      const { attemptId } = await seedFinalization(t, kind);
+      const before = (await state(t, attemptId))!;
+      const claim = await t.action(api.publishAttempts.claimPrePublicationChecks, {
+        token,
+        attemptId,
+      });
+      expect(claim).toMatchObject({ attemptId, status: "ready_to_finalize" });
+      const claimed = (await state(t, attemptId))!;
+      expect(claimed.checkClaimExpiresAt).toBe(
+        claimed.checkClaimedAt! + (kind === "package" ? 70 : 30) * 60_000,
+      );
+      await t.mutation(finalizers[kind].claim, { attemptId, claimId: "finalizer:failed" });
+      await t.mutation(finalizers[kind].release, {
+        attemptId,
+        claimId: "finalizer:failed",
+        error: "Synthetic transient finalization failure",
+      });
+      const released = (await state(t, attemptId))!;
+      expect(released.status).toBe("ready_to_finalize");
+      expect(released.finalizationClaimId).toBeUndefined();
+      expect(released.finalizationClaimedAt).toBeUndefined();
+      expect(released.finalizationClaimExpiresAt).toBeUndefined();
+      expect(released.finalizationLastError).toBe("Synthetic transient finalization failure");
+      expect(released.checks).toEqual(before.checks);
+      expect(released.files).toEqual(before.files);
+      const retry = await t.action(api.publishAttempts.claimPrePublicationChecks, {
+        token,
+        attemptId,
+      });
+      expect(retry).toMatchObject({ attemptId, status: "ready_to_finalize" });
+      expect(retry!.claimId).not.toBe(claim!.claimId);
+      expect(released.checkClaimId).toBeUndefined();
+      expect(released.checkClaimedAt).toBeUndefined();
+      expect(released.checkClaimExpiresAt).toBeUndefined();
+    },
+  );
+
+  it.each(["skill", "package"] as const)(
+    "ignores stale %s cleanup after another worker acquires the retry",
+    async (kind) => {
+      vi.stubEnv("SECURITY_SCAN_WORKER_TOKEN", token);
+      const t = convexTest(schema, modules);
+      const { attemptId } = await seedFinalization(t, kind);
+      await t.action(api.publishAttempts.claimPrePublicationChecks, { token, attemptId });
+      await t.mutation(finalizers[kind].claim, { attemptId, claimId: "finalizer:old" });
+      await t.mutation(finalizers[kind].release, {
+        attemptId,
+        claimId: "finalizer:old",
+        error: "Synthetic transient finalization failure",
+      });
+      // Also exercise replacement after the old lease expires on the unfixed baseline.
+      vi.advanceTimersByTime(70 * 60_000 + 1);
+      expect(
+        await t.action(api.publishAttempts.claimPrePublicationChecks, { token, attemptId }),
+      ).toMatchObject({ attemptId, status: "ready_to_finalize" });
+      const retryClaimed = await state(t, attemptId);
+      await t.mutation(finalizers[kind].release, { attemptId, claimId: "finalizer:old" });
+      expect(await state(t, attemptId)).toEqual(retryClaimed);
+      await t.mutation(finalizers[kind].claim, { attemptId, claimId: "finalizer:new" });
+      const finalizing = await state(t, attemptId);
+      await t.mutation(finalizers[kind].release, { attemptId, claimId: "finalizer:old" });
+      expect(await state(t, attemptId)).toEqual(finalizing);
+      expect(
+        await t.action(api.publishAttempts.claimPrePublicationChecks, { token, attemptId }),
+      ).toBeNull();
+      expect(await state(t, attemptId)).toEqual(finalizing);
+    },
+  );
 });
 
 describe("recovery scanner source claims", () => {

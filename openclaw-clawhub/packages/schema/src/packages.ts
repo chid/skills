@@ -18,12 +18,14 @@ import {
   PluginManifestSummarySchema,
 } from "./packageShared.js";
 import { CliPublishFileSchema, PublishSourceSchema } from "./schemas.js";
-import { TemplateManifestSummarySchema } from "./templates.js";
+import { TemplateDependencyInventorySchema, TemplateManifestSummarySchema } from "./templates.js";
 
 export * from "./packageShared.js";
 
-export const PACKAGE_TRENDING_LEADERBOARD_LIMIT = 200;
-export const PACKAGE_CATEGORY_BATCH_LIMIT = 200;
+export {
+  PACKAGE_CATEGORY_BATCH_LIMIT,
+  PACKAGE_TRENDING_LEADERBOARD_LIMIT,
+} from "./packageLimits.js";
 
 export {
   normalizePackageOwnerHandle,
@@ -229,6 +231,7 @@ export const ApiV1PackageResponseSchema = type({
     compatibility: PackageCompatibilitySchema.or("null").optional(),
     pluginManifestSummary: PluginManifestSummarySchema.or("null").optional(),
     templateManifestSummary: TemplateManifestSummarySchema.or("null").optional(),
+    templateInventory: TemplateDependencyInventorySchema.optional(),
     verification: PackageVerificationSummarySchema.or("null").optional(),
     artifact: PackageArtifactSummarySchema.or("null").optional(),
     scanStatus: '"clean"|"suspicious"|"malicious"|"pending"|"not-run"?',
@@ -262,6 +265,7 @@ export const ApiV1PackageVersionResponseSchema = type({
     compatibility: PackageCompatibilitySchema.or("null").optional(),
     pluginManifestSummary: PluginManifestSummarySchema.or("null").optional(),
     templateManifestSummary: TemplateManifestSummarySchema.or("null").optional(),
+    templateInventory: TemplateDependencyInventorySchema.optional(),
     verification: PackageVerificationSummarySchema.or("null").optional(),
     artifact: PackageArtifactSummarySchema.or("null").optional(),
     // Deprecated compatibility hash for exact /download ZIP bytes; use artifact.sha256 for installs.
@@ -273,30 +277,6 @@ export const ApiV1PackageVersionResponseSchema = type({
   }).or("null"),
 });
 export type ApiV1PackageVersionResponse = (typeof ApiV1PackageVersionResponseSchema)[inferred];
-
-export const ApiV1PackageVersionPublicationResponseSchema = type({
-  name: "string",
-  version: "string",
-  state: '"published"|"absent"',
-})
-  .or({ name: "string", version: "string", state: '"pending"', stage: '"staging"' })
-  .or({
-    name: "string",
-    version: "string",
-    state: '"pending"',
-    stage: '"checks"|"finalization"',
-    attemptId: "string",
-  })
-  .or({
-    name: "string",
-    version: "string",
-    state: '"failed"',
-    "attemptId?": "string",
-    recoverable: "boolean",
-  })
-  .onUndeclaredKey("reject");
-export type ApiV1PackageVersionPublicationResponse =
-  (typeof ApiV1PackageVersionPublicationResponseSchema)[inferred];
 
 export const ApiV1PluginDetailResponseSchema = ApiV1PackageResponseSchema.and({
   versions: ApiV1PackageVersionListResponseSchema,

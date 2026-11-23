@@ -11,11 +11,11 @@ import {
   requireUser,
 } from "./lib/access";
 import { GITHUB_ORG_MEMBERSHIP_VERIFICATION_MAX_AGE_MS } from "./lib/githubOrgMemberships";
-import { isPublicSkillDoc } from "./lib/globalStats";
 import { isOfficialPublisher, toPublicPublisherWithOfficial } from "./lib/officialPublishers";
 import { hasNoPublishedPackageVersions } from "./lib/packageReleaseVisibility";
 import { assertPackageRuntimeIdAvailable } from "./lib/packageRuntimeIdentity";
-import { extractPackageDigestFields, upsertPackageSearchDigest } from "./lib/packageSearchDigest";
+import { upsertPackageSearchDigest } from "./lib/packageSearchDigest";
+import { extractPackageDigestFields } from "./lib/packageSearchDigestProjection";
 import { isPackageBlockedFromPublic } from "./lib/packageSecurity";
 import { toPublicPublisher } from "./lib/public";
 import {
@@ -46,10 +46,12 @@ import {
   PUBLISHER_HANDLE_REQUIREMENTS_MESSAGE,
   normalizePublisherHandle,
 } from "./lib/publishers";
+import { publisherHasBaseStats } from "./lib/publisherStats";
 import {
   getLatestActiveReservedHandle,
   isHandleReservedForAnotherUser,
 } from "./lib/reservedHandles";
+import { isPublicSkillDoc } from "./lib/skillSafety";
 import { syncSkillSearchDigestForSkill } from "./lib/skillSearchDigest";
 import { readCanonicalStat, readPublicDownloads } from "./lib/skillStats";
 import { adjustUserSkillStatsForSkillChange } from "./lib/userSkillStats";
@@ -295,16 +297,6 @@ function clampInt(value: number, min: number, max: number) {
 
 function emptyPublisherListStats(): PublisherListStats {
   return { skills: 0, packages: 0, installs: 0, downloads: 0, stars: 0 };
-}
-
-function hasPublisherStats(publisher: Doc<"publishers">) {
-  return (
-    typeof publisher.publishedSkills === "number" &&
-    typeof publisher.publishedPackages === "number" &&
-    typeof publisher.totalInstalls === "number" &&
-    typeof publisher.totalDownloads === "number" &&
-    typeof publisher.totalStars === "number"
-  );
 }
 
 type PublicPublisherVisibility = {
@@ -764,7 +756,7 @@ async function toPublisherListItem(
       ? withoutPrivatePackages(publishedRows)
       : await getPublisherPublishedPreviewRows(ctx, publisher._id);
   const stats =
-    !options.forceComputedStats && hasPublisherStats(publisher)
+    !options.forceComputedStats && publisherHasBaseStats(publisher)
       ? getPublisherDenormalizedStats(publisher)
       : getIndexedPublisherStatsFromRows(await getRows());
   const publishedItems = options.includePublishedItems
@@ -818,7 +810,7 @@ async function toVisiblePublisherListSummary(
 ): Promise<PublisherListSummary | null> {
   const visibility = await getPublicPublisherVisibility(ctx, publisher);
   if (!visibility) return null;
-  if (!hasPublisherStats(visibility.publisher)) {
+  if (!publisherHasBaseStats(visibility.publisher)) {
     const item = await toPublisherListItem(ctx, visibility.publisher, {
       forceComputedStats: true,
       visibility,
@@ -841,7 +833,7 @@ async function toHomePublisherSummary(
   ctx: Pick<QueryCtx, "db">,
   publisher: Doc<"publishers"> | null,
 ) {
-  if (!publisher || !isPublisherActive(publisher) || !hasPublisherStats(publisher)) return null;
+  if (!publisher || !isPublisherActive(publisher) || !publisherHasBaseStats(publisher)) return null;
   if (publisher.kind === "user" && !publisher.linkedUserId) return null;
 
   const visibility = await getPublicPublisherVisibility(ctx, publisher);
@@ -2629,7 +2621,7 @@ export const getOgMetaByHandle = query({
     const publicPublisher = await toPublicPublisherWithOfficial(ctx, visibility.publisher);
     if (!publicPublisher) return null;
     const visibleUserId = visibility.publisher.kind === "user" ? visibility.linkedUser?._id : null;
-    const stats = hasPublisherStats(visibility.publisher)
+    const stats = publisherHasBaseStats(visibility.publisher)
       ? getPublisherDenormalizedStats(visibility.publisher)
       : getIndexedPublisherStatsFromRows(
           withoutPrivatePackages(await getPublisherPublishedRows(ctx, visibility.publisher._id)),

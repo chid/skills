@@ -13,7 +13,8 @@ import { createPackageSeedDefaults } from "../src/__tests__/helpers/packageSeed"
 import { api, internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import { compareCatalogSearchEntries } from "./lib/catalogPage";
-import { extractPackageDigestFields, upsertPackageSearchDigest } from "./lib/packageSearchDigest";
+import { upsertPackageSearchDigest } from "./lib/packageSearchDigest";
+import { extractPackageDigestFields } from "./lib/packageSearchDigestProjection";
 import { hashToken } from "./lib/tokens";
 import { PACKAGE_TRENDING_LEADERBOARD_KIND } from "./packageLeaderboards";
 import schema from "./schema";
@@ -470,18 +471,17 @@ describe("normal plugin catalog visibility", () => {
         const names = body.results
           ? body.results.map((entry: { package: { name: string } }) => entry.package.name)
           : body.items.map((entry: { name: string }) => entry.name);
-        const expected =
-          route.includes("highlightedOnly=true") || route.includes("sort=trending")
-            ? []
-            : route.includes("channel=private")
-              ? viewer === "anonymous"
-                ? []
-                : ["whatsapp-private"]
-              : route.includes("/code-plugins")
-                ? ["@openclaw/whatsapp"]
-                : route.includes("/bundle-plugins")
-                  ? ["whatsapp-bundle"]
-                  : expectedNames;
+        const expected = route.includes("sort=trending")
+          ? []
+          : route.includes("channel=private")
+            ? viewer === "anonymous"
+              ? []
+              : ["whatsapp-private"]
+            : route.includes("/code-plugins")
+              ? ["@openclaw/whatsapp"]
+              : route.includes("/bundle-plugins")
+                ? ["whatsapp-bundle"]
+                : expectedNames;
         expect(names.sort(), route).toEqual(expected);
       }
       const browser = viewer === "anonymous" ? t : t.withIdentity({ subject: ownerUserId });

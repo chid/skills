@@ -166,6 +166,10 @@ Local fixture data lives in `convex/devSeed.ts` and `fixtures/public-corpus/`.
 - Tag movement requires personal ownership or org owner/admin membership, records an audit event,
   and may target only an available version of the same skill.
 - Changelog is optional.
+- Skill and plugin publish previews fill an untouched changelog draft only. A manual edit,
+  including clearing the field, keeps control of that draft for the rest of the form session.
+  Changing the selected files or version invalidates pending previews and clears generated text,
+  but preserves manual text. A stale file read or preview response must not replace the current draft.
 
 ## Search
 
@@ -234,6 +238,12 @@ Local fixture data lives in `convex/devSeed.ts` and `fixtures/public-corpus/`.
 - Upload/edit: file picker + version + tag + changelog.
 - Account settings: name + delete account (permanent, non-recoverable; published skills stay public).
 - Admin: user role management + badge approvals + audit log.
+
+The skill README request belongs to the current stored version. Equivalent live
+skill snapshots and publishing loading/result state must not restart it. Reuse
+SSR text (including an empty string) or errors for the matching version; reject
+late responses after leaving that version. GitHub-backed skills keep displaying
+their cached source content.
 
 Public skill-detail metadata is registered in `publicSkillPage:getBySlug` so
 reads do not initialize publishing or schema compilation. The legacy

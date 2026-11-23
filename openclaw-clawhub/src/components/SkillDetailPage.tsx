@@ -4,7 +4,7 @@ import type { ClawdisSkillMetadata } from "clawhub-schema";
 import { inferSkillCategories, resolveSkillCategories } from "clawhub-schema/catalogMetadata";
 import { useAction, useMutation, useQueries, useQuery, type RequestForQueries } from "convex/react";
 import { ArrowLeft, TriangleAlert, Upload } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
@@ -22,6 +22,7 @@ import { hasPostPublishSearch } from "../lib/postPublishSearch";
 import { canManageSkill, isModerator } from "../lib/roles";
 import { handleSignInError } from "../lib/signInError";
 import { skillCardLoadKey } from "../lib/skillCards";
+import { buildSkillDetailTabs, type DetailTab } from "../lib/skillDetailTabs";
 import type { SkillBySlugResult, SkillPageInitialData } from "../lib/skillPage";
 import { resolveGitHubSkillReadmeHref } from "../lib/skillReadmeLinks";
 import { clearAuthError } from "../lib/useAuthError";
@@ -32,7 +33,7 @@ import { DetailSecuritySummary } from "./DetailSecuritySummary";
 import { GenericNotFoundPage } from "./GenericNotFoundPage";
 import { SkillDetailSkeleton } from "./skeletons/SkillDetailSkeleton";
 import { SkillDetailPageView } from "./SkillDetailPageView";
-import { SkillDetailTabs, type DetailTab } from "./SkillDetailTabs";
+import { SkillDetailTabs } from "./SkillDetailTabs";
 import {
   buildSkillHref,
   formatConfigSnippet,
@@ -41,7 +42,6 @@ import {
   stripFrontmatter,
 } from "./skillDetailUtils";
 import { SkillEvaluationReport, type SkillEvaluationResult } from "./SkillEvaluationReport";
-import { buildSkillInstallTabs } from "./SkillInstallCard";
 import { SkillOwnershipPanel } from "./SkillOwnershipPanel";
 import { SkillPublishSuccessDialog } from "./SkillPublishSuccessDialog";
 import { SkillRelatedSection, type RelatedSkillEntry } from "./SkillRelatedSection";
@@ -237,10 +237,12 @@ export function SkillDetailPage({
     | Array<{ publisher: { _id: Id<"publishers"> }; role: string }>
     | undefined;
 
-  const [readme, setReadme] = useState<string | null>(initialData?.readme ?? null);
-  const [readmeError, setReadmeError] = useState<string | null>(initialData?.readmeError ?? null);
-  const [loadedReadmeVersionId, setLoadedReadmeVersionId] = useState<Id<"skillVersions"> | null>(
-    initialResult?.latestVersion?._id ?? null,
+  const [{ text: readme, error: readmeError }, setReadmeResult] = useState({
+    text: initialData?.readme ?? null,
+    error: initialData?.readmeError ?? null,
+  });
+  const loadedReadmeVersionId = useRef<Id<"skillVersions"> | null>(
+    readme !== null || readmeError !== null ? (initialResult?.latestVersion?._id ?? null) : null,
   );
   const [skillCard, setSkillCard] = useState<string | null>(null);
   const [skillCardError, setSkillCardError] = useState<string | null>(null);
@@ -261,6 +263,7 @@ export function SkillDetailPage({
 
   const isLoadingSkill = result === undefined;
   const skill = result?.skill;
+  const hasSkill = Boolean(skill);
   const owner = result?.owner ?? null;
   const latestVersion = (result?.latestVersion ?? null) as SkillDetailVersion | null;
   const latestVersionId = latestVersion?._id ?? null;
@@ -424,7 +427,7 @@ export function SkillDetailPage({
   const activityTrendEndDay = getActivityTrendEndDay();
   const canonicalOwnerParam =
     typeof canonicalOwner === "string" ? canonicalOwner.trim().toLowerCase() : null;
-  const { trend: activityTrend, loading: activityTrendLoading } = useDeferredSkillActivityTrend(
+  const { trend: activityTrend } = useDeferredSkillActivityTrend(
     skill
       ? {
           slug: skill.slug,
@@ -574,16 +577,19 @@ export function SkillDetailPage({
   // Set of tab IDs that are currently rendered — used to validate hash-driven
   // navigation so stale bookmarks fall back to readme rather than leaving the
   // content pane blank.
-  const validTabIds = useMemo<Set<DetailTab>>(() => {
-    const installTabs = buildSkillInstallTabs({ clawdis, osLabels });
-    const baseTabs: DetailTab[] = isGitHubBackedSkill
-      ? ["readme"]
-      : ["readme", "files", "versions"];
-    if (hasSkillCard) baseTabs.splice(1, 0, "skill-card");
-    if (skillEvaluation) baseTabs.push("evaluation");
-    if (!isGitHubBackedSkill && (versions?.length ?? 0) > 1) baseTabs.push("compare");
-    return new Set([...baseTabs, ...installTabs.map((t) => t.id)]);
-  }, [clawdis, hasSkillCard, isGitHubBackedSkill, osLabels, skillEvaluation, versions]);
+  const detailTabs = useMemo(
+    () =>
+      buildSkillDetailTabs({
+        hasSkillCard,
+        hasEvaluation: Boolean(skillEvaluation),
+        showArchiveTabs: !isGitHubBackedSkill,
+        versionCount: versions?.length ?? 0,
+        clawdis,
+        osLabels,
+      }),
+    [clawdis, hasSkillCard, isGitHubBackedSkill, osLabels, skillEvaluation, versions],
+  );
+  const validTabIds = useMemo(() => new Set(detailTabs.map((tab) => tab.id)), [detailTabs]);
 
   useEffect(() => {
     setActiveTab((prev) => {
@@ -595,53 +601,36 @@ export function SkillDetailPage({
 
   useEffect(() => {
     let cancelled = false;
-    if (!skill) {
-      return () => {
-        cancelled = true;
-      };
-    }
+    if (!hasSkill) return undefined;
     if (!latestVersionId) {
-      setReadme(null);
-      setReadmeError(isGitHubBackedSkill ? null : "No SKILL.md available");
-      setLoadedReadmeVersionId(null);
-      return () => {
-        cancelled = true;
-      };
+      setReadmeResult({ text: null, error: isGitHubBackedSkill ? null : "No SKILL.md available" });
+      loadedReadmeVersionId.current = null;
+      return undefined;
     }
-    if (
-      latestVersionId &&
-      !(loadedReadmeVersionId === latestVersionId && (readme !== null || readmeError !== null))
-    ) {
-      setReadme(null);
-      setReadmeError(null);
-      setLoadedReadmeVersionId(latestVersionId);
+    if (loadedReadmeVersionId.current === latestVersionId) return undefined;
 
-      void getReadme({ versionId: latestVersionId })
-        .then((data) => {
-          if (cancelled) return;
-          setReadme(data.text);
-          setLoadedReadmeVersionId(latestVersionId);
-        })
-        .catch((error) => {
-          if (cancelled) return;
-          setReadmeError(error instanceof Error ? error.message : "Failed to load README");
-          setReadme(null);
-          setLoadedReadmeVersionId(latestVersionId);
+    // Published results must not restart and cancel their own request.
+    loadedReadmeVersionId.current = null;
+    setReadmeResult({ text: null, error: null });
+    void getReadme({ versionId: latestVersionId })
+      .then((data) => {
+        if (cancelled) return;
+        loadedReadmeVersionId.current = latestVersionId;
+        setReadmeResult({ text: data.text, error: null });
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        loadedReadmeVersionId.current = latestVersionId;
+        setReadmeResult({
+          text: null,
+          error: error instanceof Error ? error.message : "Failed to load README",
         });
-    }
+      });
 
     return () => {
       cancelled = true;
     };
-  }, [
-    getReadme,
-    isGitHubBackedSkill,
-    latestVersionId,
-    loadedReadmeVersionId,
-    readme,
-    readmeError,
-    skill,
-  ]);
+  }, [getReadme, hasSkill, isGitHubBackedSkill, latestVersionId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -944,7 +933,6 @@ export function SkillDetailPage({
       staffVisibilityAlert={staffVisibilityAlert}
       securityAuditSummary={securitySummary}
       activityTrend={activityTrend}
-      activityTrendLoading={activityTrendLoading}
       newVersionHref={newVersionHref}
       settingsHref={settingsHref}
       showArchiveMetadata={!isGitHubBackedSkill}
@@ -1005,7 +993,7 @@ export function SkillDetailPage({
         isPendingPublication={isPendingPublication}
         skillCardContent={displayedSkillCard}
         skillCardError={displayedSkillCardError}
-        hasSkillCard={hasSkillCard}
+        tabs={detailTabs}
         latestFiles={latestFiles}
         latestVersionId={latestVersion?._id ?? null}
         latestVersion={latestVersion?.version ?? null}

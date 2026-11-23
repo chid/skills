@@ -10,6 +10,7 @@ import {
   createUiModuleMocks,
   makeGlobalOpts as makeOpts,
 } from "../../../test/cliCommandTestKit.js";
+import { buildGitHubFolderContentHash } from "../../fileInventory.js";
 import { ApiRoutes, LegacyApiRoutes } from "../../schema/index.js";
 import * as skillStore from "../../skills.js";
 
@@ -534,7 +535,7 @@ describe("cmdUpdate", () => {
     const previousCommit = "a".repeat(40);
     const nextCommit = "b".repeat(40);
     const installedFiles = [{ path: "SKILL.md", sha256: "c".repeat(64), size: 1 }];
-    const contentHash = skillStore.buildGitHubFolderContentHash(installedFiles);
+    const contentHash = buildGitHubFolderContentHash(installedFiles);
     mockGetOptionalAuthToken.mockResolvedValue("tkn");
     mockApiRequest
       .mockResolvedValueOnce({
@@ -662,7 +663,7 @@ describe("cmdUpdate", () => {
     const previousCommit = "a".repeat(40);
     const nextCommit = "b".repeat(40);
     const installedFiles = [{ path: "SKILL.md", sha256: "c".repeat(64), size: 1 }];
-    const contentHash = skillStore.buildGitHubFolderContentHash(installedFiles);
+    const contentHash = buildGitHubFolderContentHash(installedFiles);
     mockGetOptionalAuthToken.mockResolvedValue("tkn");
     mockApiRequest
       .mockResolvedValueOnce({
@@ -799,7 +800,7 @@ describe("cmdUpdate", () => {
     const sourceRef = "skills-sh:patrick-erichsen/skills/html";
     const commit = "a".repeat(40);
     const installedFiles = [{ path: "SKILL.md", sha256: "c".repeat(64), size: 1 }];
-    const contentHash = skillStore.buildGitHubFolderContentHash(installedFiles);
+    const contentHash = buildGitHubFolderContentHash(installedFiles);
     mockGetOptionalAuthToken.mockResolvedValue("tkn");
     mockApiRequest.mockResolvedValueOnce({
       ok: true,
@@ -1648,6 +1649,38 @@ describe("cmdUpdate", () => {
     const secondRequestOrder = mockApiRequest.mock.invocationCallOrder[1];
     expect(writeOrder).toBeLessThan(secondRequestOrder);
   });
+
+  it("does not advance past a failed lockfile write during update --all", async () => {
+    mockApiRequest.mockResolvedValue({
+      latestVersion: { version: "2.0.0" },
+      moderation: null,
+    });
+    mockDownloadZip.mockResolvedValue(new Uint8Array([1, 2, 3]));
+    vi.mocked(readLockfile).mockResolvedValue({
+      version: 1,
+      skills: {
+        first: { version: "1.0.0", installedAt: 111 },
+        second: { version: "1.0.0", installedAt: 222 },
+      },
+    });
+    const writeError = new Error("Lockfile write failed");
+    vi.mocked(writeLockfile).mockRejectedValueOnce(writeError);
+
+    await expect(cmdUpdate(makeOpts(), undefined, { all: true }, false)).rejects.toBe(writeError);
+
+    expect(writeLockfile).toHaveBeenCalledExactlyOnceWith("/work", {
+      version: 1,
+      skills: {
+        first: { version: "2.0.0", installedAt: expect.any(Number) },
+        second: { version: "1.0.0", installedAt: 222 },
+      },
+    });
+    expect(writeSkillOrigin).toHaveBeenCalledOnce();
+    expect(mockApiRequest).toHaveBeenCalledOnce();
+    expect(mockDownloadZip).toHaveBeenCalledOnce();
+    expect(mockSpinner.succeed).not.toHaveBeenCalled();
+    expect(mockSpinner.fail).toHaveBeenCalledExactlyOnceWith("Lockfile write failed");
+  });
 });
 
 describe("pin commands", () => {
@@ -1803,7 +1836,7 @@ describe("cmdInstall", () => {
     const sourceRef = "skills-sh:patrick-erichsen/skills/html";
     const commit = "a".repeat(40);
     const installedFiles = [{ path: "SKILL.md", sha256: "b".repeat(64), size: 1 }];
-    const contentHash = skillStore.buildGitHubFolderContentHash(installedFiles);
+    const contentHash = buildGitHubFolderContentHash(installedFiles);
     mockGetOptionalAuthToken.mockResolvedValue("tkn");
     mockApiRequest
       .mockResolvedValueOnce({
@@ -2016,7 +2049,7 @@ describe("cmdInstall", () => {
     const sourceRef = "skills-sh:patrick-erichsen/skills/html";
     const commit = "a".repeat(40);
     const installedFiles = [{ path: "SKILL.md", sha256: "b".repeat(64), size: 1 }];
-    const contentHash = skillStore.buildGitHubFolderContentHash(installedFiles);
+    const contentHash = buildGitHubFolderContentHash(installedFiles);
     mockGetOptionalAuthToken.mockResolvedValue("tkn");
     mockApiRequest
       .mockResolvedValueOnce({

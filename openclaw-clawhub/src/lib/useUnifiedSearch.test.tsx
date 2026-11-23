@@ -2,6 +2,7 @@
 
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../__tests__/helpers/deferred";
 import { makeCanonicalExternalSearchResult } from "../__tests__/helpers/unifiedSearch";
 import { isUnifiedNativeSkillResult, useUnifiedSearch } from "./useUnifiedSearch";
 
@@ -98,21 +99,37 @@ function makeCreator(handle: string) {
   };
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
-}
-
 describe("useUnifiedSearch", () => {
   beforeEach(() => {
     searchSkillsMock.mockReset();
     fetchPluginCatalogMock.mockReset();
     convexQueryMock.mockReset();
+  });
+
+  it("retains native creation time and optional version count beyond the row fields", async () => {
+    const source = makeCanonicalSkill("weather");
+    searchSkillsMock.mockResolvedValue([
+      {
+        ...source,
+        native: {
+          ...source.native,
+          skill: { ...source.native.skill, stats: { ...source.native.skill.stats, versions: 3 } },
+        },
+      },
+    ]);
+    fetchPluginCatalogMock.mockResolvedValue({ items: [], nextCursor: null });
+    convexQueryMock.mockResolvedValue({ page: [], isDone: true });
+    const { result } = renderHook(() => useUnifiedSearch("weather", { debounceMs: 0 }));
+    await waitFor(() => expect(result.current.skillCount).toBe(1));
+    const native = result.current.skillResults.find(isUnifiedNativeSkillResult);
+    expect(native).toBeDefined();
+    if (!native) throw new Error("native skill missing");
+    const createdAt: number = native.skill.createdAt;
+    const versions: number | undefined = native.skill.stats.versions;
+    const icon: string | undefined = native.skill.icon;
+    expect(createdAt).toBe(1);
+    expect(versions).toBe(3);
+    expect(icon).toBeUndefined();
   });
 
   it("shows ready skill matches while plugin search is still pending", async () => {
@@ -122,7 +139,7 @@ describe("useUnifiedSearch", () => {
     convexQueryMock.mockResolvedValue({ page: [], isDone: true });
 
     const { result } = renderHook(() =>
-      useUnifiedSearch("weather", "all", { debounceMs: 0, publishPartialResults: true }),
+      useUnifiedSearch("weather", { debounceMs: 0, publishPartialResults: true }),
     );
     try {
       await waitFor(() => expect(result.current.skillCount).toBe(1));
@@ -144,7 +161,7 @@ describe("useUnifiedSearch", () => {
     searchSkillsMock.mockReturnValue(skills.promise);
     fetchPluginCatalogMock.mockResolvedValue({ items: [], nextCursor: null });
     convexQueryMock.mockResolvedValue({ page: [makeCreator("weather")], isDone: true });
-    const { result } = renderHook(() => useUnifiedSearch("weather", "all", { debounceMs: 0 }));
+    const { result } = renderHook(() => useUnifiedSearch("weather", { debounceMs: 0 }));
     await waitFor(() => expect(convexQueryMock).toHaveBeenCalledTimes(1));
     await act(async () => {});
     expect(result.current.creatorCount).toBe(0);
@@ -154,6 +171,100 @@ describe("useUnifiedSearch", () => {
     expect(result.current.creatorCount).toBe(1);
   });
 
+  it("keeps published result ordering until replacement limits settle for the same query", async () => {
+    const skills = deferred<ReturnType<typeof makeCanonicalSkill>[]>();
+    searchSkillsMock.mockResolvedValueOnce([makeCanonicalSkill("weather")]);
+    searchSkillsMock.mockReturnValue(skills.promise);
+    fetchPluginCatalogMock.mockResolvedValue({ items: [makePlugin("weather")], nextCursor: null });
+    convexQueryMock.mockResolvedValue({ page: [makeCreator("weather")], isDone: true });
+    const { result, rerender } = renderHook(
+      ({ limit }) =>
+        useUnifiedSearch("weather", {
+          debounceMs: 0,
+          limits: { skills: limit, plugins: limit, creators: limit },
+        }),
+      { initialProps: { limit: 1 } },
+    );
+    await waitFor(() => expect(result.current.isSearching).toBe(false));
+    const published = result.current.results;
+    expect(published.map((entry) => entry.type)).toEqual(["plugin", "skill", "creator"]);
+
+    rerender({ limit: 2 });
+    try {
+      await waitFor(() => expect(searchSkillsMock).toHaveBeenCalledTimes(2));
+      expect(searchSkillsMock).toHaveBeenLastCalledWith({ query: "weather", limit: 3 });
+      expect(result.current.isSearching).toBe(true);
+      expect(result.current.results).toBe(published);
+    } finally {
+      await act(async () => skills.resolve([makeCanonicalSkill("replacement")]));
+    }
+    await waitFor(() => expect(result.current.isSearching).toBe(false));
+    expect(result.current.results.map((entry) => entry.type)).toEqual([
+      "plugin",
+      "skill",
+      "creator",
+    ]);
+    expect(result.current.skillResults[0]).toMatchObject({ skill: { slug: "replacement" } });
+    expect(result.current.skillCount).toBe(1);
+    expect(result.current.pluginCount).toBe(1);
+    expect(result.current.creatorCount).toBe(1);
+  });
+
+  it("preserves published arrays when a pagination probe changes only hasMore", async () => {
+    const probe = deferred<{ items: ReturnType<typeof makePlugin>[]; nextCursor: null }>();
+    fetchPluginCatalogMock.mockResolvedValueOnce({
+      items: [makePlugin("weather")],
+      nextCursor: null,
+    });
+    fetchPluginCatalogMock.mockReturnValueOnce(probe.promise);
+    searchSkillsMock.mockResolvedValue([]);
+    convexQueryMock.mockResolvedValue({ page: [], isDone: true });
+    const manualCatalogSearch = { query: "weather", consumed: {}, kinds: ["plugin" as const] };
+    const { result } = renderHook(() =>
+      useUnifiedSearch("weather", {
+        debounceMs: 0,
+        limits: { plugins: 1 },
+        manualCatalogSearch,
+      }),
+    );
+    await waitFor(() => expect(result.current.isSearching).toBe(false));
+    const published = result.current.results;
+    const plugins = result.current.pluginResults;
+    expect(result.current.pluginHasMore).toBe(false);
+    try {
+      expect(fetchPluginCatalogMock).toHaveBeenCalledTimes(2);
+    } finally {
+      await act(async () =>
+        probe.resolve({ items: [makePlugin("weather"), makePlugin("extra")], nextCursor: null }),
+      );
+    }
+    await waitFor(() => expect(result.current.pluginHasMore).toBe(true));
+    expect(result.current.results).toBe(published);
+    expect(result.current.pluginResults).toBe(plugins);
+    expect(result.current.pluginCount).toBe(1);
+  });
+
+  it("clears every published group and count when search is disabled", async () => {
+    searchSkillsMock.mockResolvedValue([makeCanonicalSkill("weather")]);
+    fetchPluginCatalogMock.mockResolvedValue({ items: [makePlugin("weather")], nextCursor: null });
+    convexQueryMock.mockResolvedValue({ page: [makeCreator("weather")], isDone: true });
+    const { result, rerender } = renderHook(
+      ({ enabled }) => useUnifiedSearch("weather", { debounceMs: 0, enabled }),
+      { initialProps: { enabled: true } },
+    );
+    await waitFor(() => expect(result.current.isSearching).toBe(false));
+    expect(result.current.results).toHaveLength(3);
+    rerender({ enabled: false });
+    expect(result.current.results).toEqual([]);
+    expect(result.current.skillResults).toEqual([]);
+    expect(result.current.pluginResults).toEqual([]);
+    expect(result.current.creatorResults).toEqual([]);
+    expect(result.current.skillCount).toBe(0);
+    expect(result.current.pluginCount).toBe(0);
+    expect(result.current.creatorCount).toBe(0);
+    expect(result.current.isSearching).toBe(false);
+  });
+
   it("keeps ready matches when another result type fails later", async () => {
     const skills = deferred<ReturnType<typeof makeCanonicalSkill>[]>();
     searchSkillsMock.mockReturnValue(skills.promise);
@@ -161,7 +272,7 @@ describe("useUnifiedSearch", () => {
     convexQueryMock.mockResolvedValue({ page: [makeCreator("weather")], isDone: true });
 
     const { result } = renderHook(() =>
-      useUnifiedSearch("weather", "all", { debounceMs: 0, publishPartialResults: true }),
+      useUnifiedSearch("weather", { debounceMs: 0, publishPartialResults: true }),
     );
     try {
       await waitFor(() => expect(result.current.creatorCount).toBe(1));
@@ -185,7 +296,7 @@ describe("useUnifiedSearch", () => {
     convexQueryMock.mockResolvedValue({ page: [], isDone: true });
 
     const { result, rerender } = renderHook(
-      ({ query }) => useUnifiedSearch(query, "all", { debounceMs: 0 }),
+      ({ query }) => useUnifiedSearch(query, { debounceMs: 0 }),
       { initialProps: { query: "old" } },
     );
     await waitFor(() => expect(searchSkillsMock).toHaveBeenCalledTimes(1));
@@ -214,7 +325,7 @@ describe("useUnifiedSearch", () => {
     convexQueryMock.mockResolvedValueOnce({ page: [], isDone: true });
     convexQueryMock.mockReturnValue(creators.promise);
     const { result, rerender } = renderHook(
-      ({ query }) => useUnifiedSearch(query, "all", { debounceMs: 0 }),
+      ({ query }) => useUnifiedSearch(query, { debounceMs: 0 }),
       { initialProps: { query: "old" } },
     );
     await waitFor(() => expect(result.current.isSearching).toBe(false));
@@ -256,7 +367,7 @@ describe("useUnifiedSearch", () => {
     };
 
     const { result } = renderHook(() =>
-      useUnifiedSearch("japanese-reading-grader", "all", {
+      useUnifiedSearch("japanese-reading-grader", {
         initialData,
         debounceMs: 0,
         limits: { skills: 25, plugins: 25, creators: 25 },
@@ -269,6 +380,9 @@ describe("useUnifiedSearch", () => {
         .map((entry) => entry.skill.slug),
     ).toEqual(["japanese-reading-grader"]);
     expect(result.current.results.map((entry) => entry.type)).toEqual(["skill"]);
+    expect(result.current.skillCount).toBe(result.current.skillResults.length);
+    expect(result.current.pluginCount).toBe(result.current.pluginResults.length);
+    expect(result.current.creatorCount).toBe(result.current.creatorResults.length);
     expect(result.current.skillHasMore).toBe(true);
 
     await waitFor(() => {
@@ -278,6 +392,64 @@ describe("useUnifiedSearch", () => {
 
     expect(searchSkillsMock).not.toHaveBeenCalled();
     expect(result.current.skillHasMore).toBe(true);
+  });
+
+  it.each(["query", "limits"] as const)(
+    "fetches current results when loader data has a different %s",
+    async (mismatch) => {
+      const skills = deferred<ReturnType<typeof makeCanonicalSkill>[]>();
+      searchSkillsMock.mockReturnValue(skills.promise);
+      fetchPluginCatalogMock.mockResolvedValue({ items: [], nextCursor: null });
+      convexQueryMock.mockResolvedValue({ page: [], isDone: true });
+      const initialData = {
+        query: mismatch === "query" ? "old" : "weather",
+        activeType: "all" as const,
+        limits: { skills: mismatch === "limits" ? 24 : 25, plugins: 25, creators: 25 },
+        skillResults: [{ type: "skill" as const, ...makeSkill("old") }],
+        pluginResults: [],
+        creatorResults: [],
+        skillHasMore: false,
+        pluginHasMore: false,
+        creatorHasMore: false,
+      };
+      const { result } = renderHook(() =>
+        useUnifiedSearch("weather", { debounceMs: 0, initialData }),
+      );
+      try {
+        expect(result.current.results).toEqual([]);
+        expect(result.current.isSearching).toBe(true);
+        await waitFor(() =>
+          expect(searchSkillsMock).toHaveBeenCalledWith({ query: "weather", limit: 26 }),
+        );
+      } finally {
+        await act(async () => skills.resolve([makeCanonicalSkill("current")]));
+      }
+      await waitFor(() => expect(result.current.isSearching).toBe(false));
+      expect(result.current.skillResults).toEqual([
+        expect.objectContaining({ skill: expect.objectContaining({ slug: "current" }) }),
+      ]);
+    },
+  );
+
+  it("still probes creators when every visible result limit is zero", async () => {
+    convexQueryMock.mockResolvedValue({ page: [makeCreator("weather")], isDone: true });
+    const { result } = renderHook(() =>
+      useUnifiedSearch("weather", {
+        debounceMs: 0,
+        limits: { skills: 0, plugins: 0, creators: 0 },
+      }),
+    );
+    await waitFor(() => expect(result.current.isSearching).toBe(false));
+    expect(convexQueryMock).toHaveBeenCalledTimes(1);
+    expect(convexQueryMock.mock.calls[0]?.[1]).toEqual({
+      query: "weather",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+    expect(searchSkillsMock).not.toHaveBeenCalled();
+    expect(fetchPluginCatalogMock).not.toHaveBeenCalled();
+    expect(result.current.results).toEqual([]);
+    expect(result.current.creatorCount).toBe(0);
+    expect(result.current.creatorHasMore).toBe(true);
   });
 
   it("requests one extra result and exposes hasMore without inflating counts", async () => {
@@ -297,7 +469,7 @@ describe("useUnifiedSearch", () => {
     });
 
     const { result } = renderHook(() =>
-      useUnifiedSearch("ghost", "all", {
+      useUnifiedSearch("ghost", {
         debounceMs: 0,
         limits: { skills: 2, plugins: 2, creators: 2 },
       }),
@@ -355,7 +527,7 @@ describe("useUnifiedSearch", () => {
     convexQueryMock.mockResolvedValue({ page: [], continueCursor: null, isDone: true });
 
     const { result } = renderHook(() =>
-      useUnifiedSearch("html", "skills", { debounceMs: 0, limits: { skills: 10 } }),
+      useUnifiedSearch("html", { debounceMs: 0, limits: { skills: 10 } }),
     );
 
     await waitFor(() => expect(result.current.skillCount).toBe(2));
@@ -376,7 +548,7 @@ describe("useUnifiedSearch", () => {
     convexQueryMock.mockResolvedValue({ page: [], continueCursor: null, isDone: true });
 
     renderHook(() =>
-      useUnifiedSearch("ghost", "all", {
+      useUnifiedSearch("ghost", {
         debounceMs: 0,
         limits: { skills: 150, plugins: 150, creators: 150 },
       }),
@@ -411,7 +583,7 @@ describe("useUnifiedSearch", () => {
     });
 
     const { result } = renderHook(() =>
-      useUnifiedSearch("ghost", "creators", {
+      useUnifiedSearch("ghost", {
         debounceMs: 0,
         limits: { creators: 150 },
       }),

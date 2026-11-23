@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { getFunctionName } from "convex/server";
 import { strToU8, zipSync } from "fflate";
 import type { ReactNode } from "react";
@@ -465,6 +465,95 @@ describe("Upload route", () => {
     await waitFor(() => {
       expect(publishButton.getAttribute("disabled")).toBeNull();
     });
+  });
+
+  it.each([
+    ["slug collision", "Slug is already taken. Choose a different slug."],
+    ["license acceptance", "Accept the MIT-0 license terms to publish this skill."],
+    ["required file", "SKILL.md is required."],
+    ["file size", "Each file must be 10MB or smaller: notes.md"],
+    ["total size", "Total file size exceeds 50MB."],
+  ])("rejects invalid %s at the form boundary before uploading", async (invalid, message) => {
+    if (invalid === "slug collision") {
+      const defaultQuery = useQueryMock.getMockImplementation();
+      useQueryMock.mockImplementation((fn: unknown, args: unknown) => {
+        if (
+          fn &&
+          getFunctionName(fn as Parameters<typeof getFunctionName>[0]) ===
+            "skills:checkSlugAvailability"
+        ) {
+          return { available: false, reason: "taken", message, url: "/local/cool-skill" };
+        }
+        return defaultQuery?.(fn, args);
+      });
+    }
+    render(<Upload />);
+    fillValidPublishFields();
+    const files = [
+      new File(["# Skill"], invalid === "required file" ? "notes.md" : "SKILL.md", {
+        type: "text/markdown",
+      }),
+    ];
+    if (invalid === "file size") {
+      const huge = new File(["notes"], "notes.md", { type: "text/markdown" });
+      Object.defineProperty(huge, "size", { value: 10 * 1024 * 1024 + 1 });
+      files.push(huge);
+    }
+    if (invalid === "total size") {
+      for (let index = 0; index < 6; index += 1) {
+        const file = new File(["notes"], `notes-${index}.md`, { type: "text/markdown" });
+        Object.defineProperty(file, "size", { value: 9 * 1024 * 1024 });
+        files.push(file);
+      }
+    }
+    fireEvent.change(screen.getByTestId("upload-input"), { target: { files } });
+    const license = await screen.findByRole("checkbox", {
+      name: /i have the rights to publish this skill under mit-0/i,
+    });
+    if (invalid !== "license acceptance") fireEvent.click(license);
+    const submit = screen.getByRole("button", { name: /publish skill/i });
+    expect(submit.getAttribute("disabled")).not.toBeNull();
+
+    fireEvent.submit(submit.closest("form") as HTMLFormElement);
+
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+    expect(generateUploadUrl).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(publishVersion).not.toHaveBeenCalled();
+  });
+
+  it("submits prepared values when shared form validation succeeds", async () => {
+    generateUploadUrl.mockResolvedValue("https://upload.local");
+    publishVersion.mockResolvedValue(null);
+    render(<Upload />);
+    fillValidPublishFields();
+    fireEvent.change(screen.getByTestId("upload-input"), {
+      target: { files: [new File(["# Skill"], "SKILL.md", { type: "text/markdown" })] },
+    });
+    fireEvent.click(
+      await screen.findByRole("checkbox", {
+        name: /i have the rights to publish this skill under mit-0/i,
+      }),
+    );
+    const submit = screen.getByRole("button", { name: /publish skill/i });
+    await waitFor(() => expect(submit.getAttribute("disabled")).toBeNull());
+
+    fireEvent.submit(submit.closest("form") as HTMLFormElement);
+
+    await waitFor(() => expect(publishVersion).toHaveBeenCalledTimes(1));
+    expect(generateUploadUrl).toHaveBeenCalledTimes(1);
+    expect(publishVersion).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ownerHandle: "local",
+        slug: "cool-skill",
+        displayName: "Cool Skill",
+        version: "1.2.3",
+        acceptLicenseTerms: true,
+        tags: ["latest"],
+        files: [expect.objectContaining({ path: "SKILL.md", storageId: "storage-id" })],
+      }),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("extracts zip uploads and unwraps top-level folders", async () => {
@@ -1217,6 +1306,56 @@ describe("Upload route", () => {
       2,
       expect.objectContaining({ filePaths: ["SKILL.md", "scripts/beta.sh"] }),
     );
+  });
+
+  it.each([
+    { description: "a manual edit", draft: "Manual release notes." },
+    { description: "clearing a manual draft", draft: "" },
+  ])("keeps $description when a pending changelog preview resolves", async ({ draft }) => {
+    useSearchMock.mockReturnValue({ updateSlug: "changelog-manual-skill" });
+    useQueryMock.mockImplementation((fn: unknown, args: unknown) => {
+      if (args === "skip") return undefined;
+      const name = fn ? getFunctionName(fn as Parameters<typeof getFunctionName>[0]) : "";
+      if (name === "skills:getBySlug") {
+        return {
+          skill: { slug: "changelog-manual-skill", displayName: "Changelog Manual Skill" },
+          latestVersion: { version: "1.0.0" },
+          owner: { handle: "alice", displayName: "Alice" },
+        };
+      }
+      if (name === "publishers:listMine") return [];
+      return null;
+    });
+    let resolvePreview: ((value: { changelog: string }) => void) | undefined;
+    generateChangelogPreview.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePreview = resolve;
+        }),
+    );
+
+    render(<Upload />);
+
+    const readme = new File(
+      ["---\nname: changelog-manual-skill\n---\n# Changelog Manual Skill"],
+      "SKILL.md",
+      { type: "text/markdown" },
+    );
+    fireEvent.change(screen.getByTestId("upload-input"), { target: { files: [readme] } });
+    await waitFor(() => {
+      expect(generateChangelogPreview).toHaveBeenCalledTimes(1);
+    });
+
+    const changelog = screen.getByPlaceholderText(
+      "Describe what changed in this skill...",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(changelog, { target: { value: "Manual release notes." } });
+    if (draft === "") fireEvent.change(changelog, { target: { value: "" } });
+    await act(async () => {
+      resolvePreview?.({ changelog: "- Stale generated text." });
+    });
+
+    expect(changelog.value).toBe(draft);
   });
 
   it("keeps a manually written changelog when the file set changes", async () => {

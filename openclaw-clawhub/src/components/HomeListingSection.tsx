@@ -142,12 +142,23 @@ function HomeListingResults({
   );
 }
 
-function HomeListingPluginRow({ plugin }: { plugin: PackageListItem }) {
+function HomeListingPluginRow({
+  plugin,
+  showDownloads,
+}: {
+  plugin: PackageListItem;
+  showDownloads: boolean;
+}) {
   const name = presentationTitle(plugin.displayName, plugin.name);
   const pluginHref = buildPluginDetailHref(plugin.name, { ownerHandle: plugin.ownerHandle });
 
   return (
-    <Link to={pluginHref} className="home-v2-listing-row home-v2-listing-row-with-icon">
+    <Link
+      to={pluginHref}
+      className={`home-v2-listing-row home-v2-listing-row-with-icon${
+        showDownloads ? "" : " has-no-stats"
+      }`}
+    >
       <span className="home-v2-listing-row-icon" aria-hidden="true">
         <MarketplaceIcon
           kind="plugin"
@@ -172,11 +183,13 @@ function HomeListingPluginRow({ plugin }: { plugin: PackageListItem }) {
           {truncateText(plugin.summary || "Gateway plugin for OpenClaw workflows.", 80)}
         </p>
       </div>
-      <div className="home-v2-listing-row-stats" aria-label="Downloads">
-        <span>
-          {formatCompactStat(plugin.trending24h?.downloads ?? plugin.stats?.downloads ?? 0)}
-        </span>
-      </div>
+      {showDownloads ? (
+        <div className="home-v2-listing-row-stats" aria-label="Downloads">
+          <span>
+            {formatCompactStat(plugin.trending24h?.downloads ?? plugin.stats?.downloads ?? 0)}
+          </span>
+        </div>
+      ) : null}
     </Link>
   );
 }
@@ -199,18 +212,7 @@ function createInitialListingCache(initialListing: HomeListingInitialData | null
       categorySlugs: initialListing.categorySlugs,
       fetchLimit: initialListing.fetchLimit,
     }),
-    initialListing.kind === "skills"
-      ? {
-          kind: "skills",
-          items: initialListing.items,
-          hasMore: initialListing.hasMore,
-          trendingState: initialListing.trendingState,
-        }
-      : {
-          kind: "plugins",
-          items: initialListing.items,
-          hasMore: initialListing.hasMore,
-        },
+    initialListing,
   );
   return cache;
 }
@@ -289,6 +291,8 @@ export function HomeListingSection({
     [categorySlug],
   );
   const listingCategories = kind === "skills" ? SKILL_CATEGORIES : PLUGIN_CATEGORIES;
+  // Featured is a curated order, so download counts would read as a ranking it does not use.
+  const showDownloads = tab !== "featured";
 
   const visibleTabs =
     kind === "skills"
@@ -317,27 +321,32 @@ export function HomeListingSection({
       categorySlugs,
       fetchLimit,
     });
-    const cached = listingCache.get(cacheKey);
-    if (cached) {
-      if (cached.kind === "skills") {
-        setSkills(cached.items);
-        setTrendingState(cached.trendingState);
+    const controller = new AbortController();
+    const publishListing = (entry: HomeListingCacheEntry) => {
+      if (controller.signal.aborted) return;
+      listingCache.set(cacheKey, entry);
+      if (entry.kind === "skills") {
+        setSkills(entry.items);
+        setTrendingState(entry.trendingState);
         if (tab === "trending") {
-          const unavailable = cached.trendingState === "unavailable";
+          const unavailable = entry.trendingState === "unavailable";
           setCanonicalTrendingUnavailable(unavailable);
           if (unavailable) setTab("featured");
         }
       } else {
-        setPlugins(cached.items);
+        setPlugins(entry.items);
         setTrendingState(undefined);
       }
-      setListingHasMore(cached.hasMore);
+      setListingHasMore(entry.hasMore);
       setStatus("idle");
+    };
+    const cached = listingCache.get(cacheKey);
+    if (cached) {
+      publishListing(cached);
       setLoadingMore(false);
       return undefined;
     }
 
-    const controller = new AbortController();
     // "Load more" only grows fetchLimit: keep the existing rows mounted and
     // append, instead of swapping in the skeleton (which collapses height and
     // throws away the scroll position).
@@ -351,36 +360,21 @@ export function HomeListingSection({
 
     const load =
       kind === "skills"
-        ? fetchSkillListing(tab, categorySlugs, fetchLimit, controller.signal).then((result) => {
-            if (controller.signal.aborted) return;
-            listingCache.set(cacheKey, {
+        ? fetchSkillListing(tab, categorySlugs, fetchLimit, controller.signal).then((result) =>
+            publishListing({
               kind: "skills",
               items: result.page,
               hasMore: result.hasMore,
               trendingState: result.trendingState,
-            });
-            setSkills(result.page);
-            setTrendingState(result.trendingState);
-            if (tab === "trending") {
-              const unavailable = result.trendingState === "unavailable";
-              setCanonicalTrendingUnavailable(unavailable);
-              if (unavailable) setTab("featured");
-            }
-            setListingHasMore(result.hasMore);
-            setStatus("idle");
-          })
-        : fetchPluginListing(tab, categorySlugs, fetchLimit, controller.signal).then((result) => {
-            if (controller.signal.aborted) return;
-            listingCache.set(cacheKey, {
+            }),
+          )
+        : fetchPluginListing(tab, categorySlugs, fetchLimit, controller.signal).then((result) =>
+            publishListing({
               kind: "plugins",
               items: result.items,
               hasMore: result.hasMore,
-            });
-            setPlugins(result.items);
-            setTrendingState(undefined);
-            setListingHasMore(result.hasMore);
-            setStatus("idle");
-          });
+            }),
+          );
 
     load
       .catch(() => {
@@ -673,7 +667,7 @@ export function HomeListingSection({
 
       {activeStatus === "idle" && activeItems.length > 0 ? (
         kind === "skills" ? (
-          <SkillListingHead />
+          <SkillListingHead showDownloads={showDownloads} />
         ) : (
           <div
             className={`home-v2-listing-head${
@@ -683,16 +677,21 @@ export function HomeListingSection({
           >
             {kind === "plugins" ? <span className="home-v2-listing-head-icon-spacer" /> : null}
             <span className="home-v2-listing-head-label">Plugin</span>
-            <span className="home-v2-listing-head-stat">Downloads</span>
+            {showDownloads ? <span className="home-v2-listing-head-stat">Downloads</span> : null}
           </div>
         )
       ) : null}
 
       {activeStatus === "loading" ? (
         kind === "skills" ? (
-          <SkillListingSkeleton />
+          <SkillListingSkeleton showDownloads={showDownloads} />
         ) : (
-          <BrowseResultsSkeleton label="Plugin" showIcon={kind === "plugins"} variant="list" />
+          <BrowseResultsSkeleton
+            label="Plugin"
+            showIcon={kind === "plugins"}
+            variant="list"
+            showStats={showDownloads}
+          />
         )
       ) : null}
 
@@ -740,6 +739,7 @@ export function HomeListingSection({
                       : String(entry.skill._id)
                 }
                 entry={entry}
+                showDownloads={showDownloads}
               />
             ))}
           </div>
@@ -754,7 +754,11 @@ export function HomeListingSection({
         >
           <div className="home-v2-listing-list">
             {visiblePlugins.map((plugin) => (
-              <HomeListingPluginRow key={plugin.name} plugin={plugin} />
+              <HomeListingPluginRow
+                key={plugin.name}
+                plugin={plugin}
+                showDownloads={showDownloads}
+              />
             ))}
           </div>
         </HomeListingResults>

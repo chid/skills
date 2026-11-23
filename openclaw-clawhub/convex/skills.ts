@@ -41,6 +41,7 @@ import {
   appendSkillModerationEventLog,
 } from "./lib/artifactModeration";
 import { getSkillBadgeMap, getSkillBadgeMaps, isSkillHighlighted } from "./lib/badges";
+import { upsertSkillBadge, removeSkillBadge, setSkillFeaturedForActor } from "./lib/badgeWrites";
 import { scheduleNextBatchIfNeeded } from "./lib/batching";
 import {
   type CatalogTextMatch as SkillCatalogSearchMatch,
@@ -54,19 +55,13 @@ import {
   getActivityTrendRangeForEndDay,
 } from "./lib/downloadTrend";
 import { embeddingVisibilityFor } from "./lib/embeddingVisibility";
-import { assertFeaturedCapacity } from "./lib/featuredPolicy";
 import { storedFilesValidator } from "./lib/fileValidators";
 import {
   canHealSkillOwnershipByGitHubProviderAccountId,
   getGitHubProviderAccountId,
 } from "./lib/githubIdentity";
 import { deleteGitHubSkillScansForSkill } from "./lib/githubSkillScans";
-import {
-  adjustGlobalPublicSkillsCount,
-  getPublicSkillVisibilityDelta,
-  isPublicSkillDoc,
-  readGlobalPublicSkillsCount,
-} from "./lib/globalStats";
+import { adjustGlobalPublicSkillsCount, readGlobalPublicSkillsCount } from "./lib/globalStats";
 import {
   decodeIndexCursor as decodePublicListCursor,
   encodeIndexCursor as encodeIndexKey,
@@ -75,7 +70,12 @@ import {
   TRENDING_LEADERBOARD_KIND,
   TRENDING_NON_SUSPICIOUS_LEADERBOARD_KIND,
 } from "./lib/leaderboards";
-import { deriveModerationFlags } from "./lib/moderation";
+import {
+  deriveModerationFlags,
+  isPendingSkillFinalizationBlocked,
+  isScannerManagedReason,
+  USER_MODERATION_REASON,
+} from "./lib/moderation";
 import { buildModerationSnapshot } from "./lib/moderationEngine";
 import {
   legacyFlagsFromVerdict,
@@ -156,11 +156,7 @@ import {
   readSkillPublicationProgress,
   readSkillVersionPublicationProgress,
 } from "./lib/skillPublicationProgress";
-import {
-  publishVersionForUser,
-  queueHighlightedWebhook,
-  type SkillPublishResult,
-} from "./lib/skillPublish";
+import { publishVersionForUser, type SkillPublishResult } from "./lib/skillPublish";
 import {
   qualityAssessmentValidator,
   type StoredQualityAssessment,
@@ -182,13 +178,11 @@ import {
   isSkillReviewFlagged,
   isSkillSuspicious,
   isSkillTransferBlockedByModeration,
+  getPublicSkillVisibilityDelta,
+  isPublicSkillDoc,
 } from "./lib/skillSafety";
-import {
-  digestToHydratableSkill,
-  digestToOwnerInfo,
-  extractValidatedDigestFields,
-  upsertSkillSearchDigest,
-} from "./lib/skillSearchDigest";
+import { extractValidatedDigestFields, upsertSkillSearchDigest } from "./lib/skillSearchDigest";
+import { digestToHydratableSkill, digestToOwnerInfo } from "./lib/skillSearchDigestProjection";
 import { assertValidSkillSlug, normalizeSkillSlug } from "./lib/skillSlugValidator";
 import {
   createInitialSkillStats,
@@ -253,7 +247,6 @@ const MAX_SKILL_SLUG_ALIASES_PER_MERGE = 200;
 const MAX_MODERATION_NOTE_LENGTH = 1200;
 const DEFAULT_STAFF_AUDIT_LOG_LIMIT = 10;
 const MAX_STAFF_AUDIT_LOG_LIMIT = 50;
-const USER_MODERATION_REASON = "user.moderation";
 const SKILL_CATALOG_CURSOR_PREFIX = "skillcat:";
 
 function buildStructuredModerationPatch(params: {
@@ -889,13 +882,6 @@ function stripSuspiciousFlag(flags: string[] | undefined) {
   return next.length ? next : undefined;
 }
 
-function isScannerManagedReason(reason: string | undefined) {
-  if (!reason) return false;
-  return (
-    reason === "pending.scan" || reason === "pending.scan.stale" || reason.startsWith("scanner.")
-  );
-}
-
 // Reasons stamped by scanners that no longer run (the static publish scan and
 // VirusTotal). The latest-version moderation backfill rebuilds these rows from
 // ClawScan so retired scanner reasons do not linger as pending or clean states.
@@ -913,28 +899,6 @@ function shouldPreserveExistingModerationLock(
 ) {
   if (skill.moderationStatus !== "hidden") return false;
   return !isScannerManagedReason(skill.moderationReason);
-}
-
-// Delete, removal, and staff holds must survive a staged publish. The
-// operational retry helper is stricter: it also stops scanner and
-// quality hides, because a retry must not resume a skill held after
-// staging. A normal finalizer still has to publish a corrected version.
-function isPendingSkillFinalizationBlocked(
-  skill: Pick<Doc<"skills">, "softDeletedAt" | "moderationStatus" | "moderationReason">,
-) {
-  if (skill.softDeletedAt || skill.moderationStatus === "removed") return true;
-  if (skill.moderationStatus !== "hidden") return false;
-  const reason = skill.moderationReason;
-  if (
-    reason === "pending.publication" ||
-    reason === "quality.low" ||
-    reason === USER_MODERATION_REASON ||
-    reason === "manual.version_revoked" ||
-    isScannerManagedReason(reason)
-  ) {
-    return false;
-  }
-  return true;
 }
 
 function shouldSyncModerationFromLatestVersion(
@@ -1723,8 +1687,6 @@ type DashboardSkillListItem = {
   updatedAt: number;
 };
 
-type BadgeKind = Doc<"skillBadges">["kind"];
-
 async function buildPublicSkillEntries(
   ctx: QueryCtx,
   skills: HydratableSkill[],
@@ -2070,56 +2032,6 @@ async function loadHighlightedSkills(ctx: QueryCtx, limit: number) {
   }
 
   return skills;
-}
-
-async function upsertSkillBadge(
-  ctx: MutationCtx,
-  skillId: Id<"skills">,
-  kind: BadgeKind,
-  userId: Id<"users">,
-  at: number,
-) {
-  const existing = await ctx.db
-    .query("skillBadges")
-    .withIndex("by_skill_kind", (q) => q.eq("skillId", skillId).eq("kind", kind))
-    .unique();
-  if (existing) {
-    await ctx.db.patch(existing._id, { byUserId: userId, at });
-  } else {
-    if (kind === "highlighted") await assertFeaturedCapacity(ctx, "skill");
-    await ctx.db.insert("skillBadges", {
-      skillId,
-      kind,
-      byUserId: userId,
-      at,
-    });
-  }
-  // Keep denormalized badges field on skill doc in sync
-  const skill = await ctx.db.get(skillId);
-  if (skill) {
-    await ctx.db.patch(skillId, {
-      badges: {
-        ...(skill.badges as Record<string, unknown> | undefined),
-        [kind]: { byUserId: userId, at },
-      },
-    });
-  }
-}
-
-async function removeSkillBadge(ctx: MutationCtx, skillId: Id<"skills">, kind: BadgeKind) {
-  const existing = await ctx.db
-    .query("skillBadges")
-    .withIndex("by_skill_kind", (q) => q.eq("skillId", skillId).eq("kind", kind))
-    .unique();
-  if (existing) {
-    await ctx.db.delete(existing._id);
-  }
-  // Keep denormalized badges field on skill doc in sync
-  const skill = await ctx.db.get(skillId);
-  if (skill) {
-    const { [kind]: _, ...remainingBadges } = (skill.badges ?? {}) as Record<string, unknown>;
-    await ctx.db.patch(skillId, { badges: remainingBadges });
-  }
 }
 
 export const getGitHubScanForAudit = query({
@@ -3514,11 +3426,11 @@ export const report = mutation({
     const { userId } = await requireUser(ctx);
     const skill = await ctx.db.get(args.skillId);
     if (!skill || skill.softDeletedAt || skill.moderationStatus === "removed") {
-      throw new Error("Skill not found");
+      throw new ConvexError("Skill not found");
     }
     const reason = args.reason.trim();
     if (!reason) {
-      throw new Error("Report reason required.");
+      throw new ConvexError("Report reason required.");
     }
 
     const existing = await ctx.db
@@ -3529,7 +3441,9 @@ export const report = mutation({
 
     const activeReports = await countActiveReportsForUser(ctx, userId);
     if (activeReports >= MAX_ACTIVE_REPORTS_PER_USER) {
-      throw new Error("Report limit reached. Please wait for moderation before reporting more.");
+      throw new ConvexError(
+        "Report limit reached. Please wait for moderation before reporting more.",
+      );
     }
 
     const now = Date.now();
@@ -5412,6 +5326,7 @@ async function buildPublicSkillApiListEntryFromDigest(
       slug: publicSkill.slug,
       displayName: publicSkill.displayName,
       summary: publicSkill.summary,
+      categories: resolveStoredSkillCategories(digest),
       topics: publicSkill.topics,
       tags: publicSkill.tags,
       stats: publicSkill.stats,
@@ -8868,48 +8783,6 @@ export const setBatch = mutation({
     await setSkillFeaturedForActor(ctx, user, skill, nextBatch);
   },
 });
-
-export async function setSkillFeaturedForActor(
-  ctx: MutationCtx,
-  actor: Doc<"users">,
-  skill: Doc<"skills">,
-  nextBatch: string | undefined,
-  notify = true,
-) {
-  const existingBadges = await getSkillBadgeMap(ctx, skill._id);
-  const previousHighlighted = isSkillHighlighted({ badges: existingBadges });
-  const featured = nextBatch === "highlighted";
-  const result = { ok: true as const, featured, skillId: skill._id, slug: skill.slug };
-  // Keeping a selection must preserve its timestamp, ordering and notifications.
-  if (featured && previousHighlighted) return result;
-  if (!featured && !previousHighlighted && nextBatch === skill.batch) return result;
-  const now = Date.now();
-
-  if (featured) {
-    await upsertSkillBadge(ctx, skill._id, "highlighted", actor._id, now);
-  } else {
-    await removeSkillBadge(ctx, skill._id, "highlighted");
-  }
-
-  await ctx.db.patch(skill._id, {
-    batch: nextBatch,
-    updatedAt: now,
-  });
-  await ctx.db.insert("auditLogs", {
-    actorUserId: actor._id,
-    action: "badge.highlighted",
-    targetType: "skill",
-    targetId: skill._id,
-    metadata: { highlighted: featured },
-    createdAt: now,
-  });
-
-  if (featured && !previousHighlighted && notify) {
-    await queueHighlightedWebhook(ctx, skill._id);
-  }
-
-  return result;
-}
 
 export const setSkillFeaturedForUserInternal = internalMutation({
   args: {

@@ -2,9 +2,10 @@ import { ConvexError, v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
-import { renderFeaturedEvidence } from "./featuredIntelligence";
 import { internalMutation, internalQuery, mutation, query } from "./functions";
 import { assertModerator, requireUser } from "./lib/access";
+import { setPackageFeaturedForActor, setSkillFeaturedForActor } from "./lib/badgeWrites";
+import { renderFeaturedEvidence } from "./lib/featuredIntelligence";
 import { FEATURED_CATALOG_SIZE } from "./lib/featuredPolicy";
 import {
   FEATURED_EDITORIAL_SLOTS,
@@ -14,8 +15,6 @@ import {
   type EditorialSelection,
 } from "./lib/featuredSelections";
 import { searchArtifactKind, type SearchCurrentResult } from "./lib/searchInsights";
-import { setPackageFeaturedForActor } from "./packages";
-import { setSkillFeaturedForActor } from "./skills";
 
 type Kind = "plugin" | "skill";
 type SelectionState = {
@@ -46,6 +45,7 @@ async function getState(ctx: QueryCtx, artifactKind: Kind): Promise<SelectionSta
   const current: SearchCurrentResult[] = editorial.length
     ? await ctx.runQuery(internal.featuredArtifacts.readInternal, {
         identities: editorial.map((item) => item.id),
+        editorial: true,
       })
     : [];
   const artifacts = new Map(current.map((item) => [item.id, item]));
@@ -231,10 +231,19 @@ async function publishForActor(
     );
   // All eligibility reads and badge changes belong to one transaction. A scan,
   // version, editorial edit or competing publication cannot race this approval.
-  const current: SearchCurrentResult[] = await ctx.runQuery(
-    internal.featuredArtifacts.readInternal,
-    { identities: args.items.map((item) => item.id) },
-  );
+  const current: SearchCurrentResult[] = [];
+  for (const basis of ["editorial", "telemetry"] as const) {
+    const identities = args.items
+      .filter((item) => item.selectionBasis === basis)
+      .map((item) => item.id);
+    if (!identities.length) continue;
+    current.push(
+      ...(await ctx.runQuery(internal.featuredArtifacts.readInternal, {
+        identities,
+        editorial: basis === "editorial" ? true : undefined,
+      })),
+    );
+  }
   const artifacts = new Map(current.map((item) => [item.id, item]));
   for (const item of args.items) {
     const artifact = artifacts.get(item.id);

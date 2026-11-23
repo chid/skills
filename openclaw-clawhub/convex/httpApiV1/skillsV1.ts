@@ -14,6 +14,7 @@ import {
   SkillVersionRevokeRequestSchema,
   parseArk,
 } from "clawhub-schema";
+import { isSkillCategorySlug, resolveStoredSkillCategories } from "clawhub-schema/catalogMetadata";
 import { ApiRoutes } from "clawhub-schema/routes";
 import { formatSecurityAuditOverview } from "clawhub-schema/securityAudit";
 import { normalizeContentType } from "clawhub-schema/textFiles";
@@ -177,6 +178,9 @@ type ListSkillsResult = {
       slug: string;
       displayName: string;
       summary?: string;
+      categories?: string[];
+      inferredCategories?: string[];
+      inferredFromVersionId?: Id<"skillVersions">;
       topics?: string[];
       tags: Record<string, Id<"skillVersions">>;
       stats: unknown;
@@ -433,6 +437,76 @@ function scanReportPart(status: Record<string, unknown>, key: string) {
   return (report as Record<string, unknown>)[key] ?? null;
 }
 
+type FailedPublication = {
+  stage: string;
+  retrying: boolean;
+  checks: { trufflehog: string; clawscan: string };
+  guidance: string;
+};
+
+// Present only when the checks stopped before a verdict; see
+// failedSkillPublicationReport, which chooses these fields.
+function failedPublication(status: Record<string, unknown>): FailedPublication | null {
+  if (status.status !== "failed") return null;
+  const value = status.publication;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const publication = value as Partial<FailedPublication>;
+  const checks = publication.checks;
+  if (
+    typeof publication.stage !== "string" ||
+    typeof publication.retrying !== "boolean" ||
+    typeof publication.guidance !== "string" ||
+    typeof checks?.trufflehog !== "string" ||
+    typeof checks.clawscan !== "string"
+  )
+    return null;
+  return {
+    stage: publication.stage,
+    retrying: publication.retrying,
+    checks: { trufflehog: checks.trufflehog, clawscan: checks.clawscan },
+    guidance: publication.guidance,
+  };
+}
+
+function failedPublicationReadme(scanId: string, publication: FailedPublication) {
+  const next =
+    publication.guidance === "remove_python_bytecode"
+      ? [
+          "ClawHub cannot safely inspect packaged Python bytecode. Remove `.pyc`, `.pyo`, and `.pyd` files, then publish a new version.",
+        ]
+      : [
+          "A required scanner did not finish. You do not need to change the submitted files.",
+          "",
+          publication.retrying
+            ? "Another check attempt is already waiting. You do not need a new version."
+            : "ClawHub will not retry this version on its own. Ask for a retry with this version: https://github.com/openclaw/clawhub/issues/new",
+        ];
+  return [
+    "# ClawHub Scan Report",
+    "",
+    `Scan ID: ${scanId}`,
+    "Status: failed (no safety verdict)",
+    "",
+    "The security checks for this submitted version did not complete, so ClawHub has no safety verdict for it. This is not a finding against the submitted files. The version is not public or installable.",
+    "",
+    "## Checks",
+    "",
+    `- Secret check: ${publication.checks.trufflehog}`,
+    `- Security check: ${publication.checks.clawscan}`,
+    "",
+    "## What to do",
+    "",
+    ...next,
+    "",
+    "## Files",
+    "",
+    "- `manifest.json`: artifact identity, scan status, and timestamps.",
+    "- `publication.json`: publication stage, check states, and whether a retry is waiting.",
+    "- `README.md`: this guide.",
+    "",
+  ].join("\n");
+}
+
 function buildSkillScanReportZip(status: Record<string, unknown>) {
   const manifest = {
     scanId: status.scanId,
@@ -447,6 +521,17 @@ function buildSkillScanReportZip(status: Record<string, unknown>) {
   };
   const scanIdText = typeof status.scanId === "string" ? status.scanId : "";
   const statusText = typeof status.status === "string" ? status.status : "";
+  const publication = failedPublication(status);
+  if (publication) {
+    return buildDeterministicZip([
+      { path: "manifest.json", bytes: encodeJsonEntry(manifest) },
+      { path: "publication.json", bytes: encodeJsonEntry(publication) },
+      {
+        path: "README.md",
+        bytes: encodeTextEntry(failedPublicationReadme(scanIdText, publication)),
+      },
+    ]);
+  }
   const readme = [
     "# ClawHub Scan Report",
     "",
@@ -1451,7 +1536,14 @@ export async function listSkillsV1Handler(ctx: ActionCtx, request: Request) {
   const url = new URL(request.url);
   const limit = toOptionalNumber(url.searchParams.get("limit"));
   const rawCursor = url.searchParams.get("cursor")?.trim() || undefined;
+  const categorySlug = url.searchParams.get("category")?.trim().toLowerCase();
+  if (categorySlug !== undefined && !isSkillCategorySlug(categorySlug)) {
+    return text("Invalid skill category", 400, rate.headers);
+  }
   const rawPrefix = url.searchParams.get("prefix");
+  if (categorySlug && rawPrefix !== null) {
+    return text("Category and prefix cannot be combined", 400, rate.headers);
+  }
   const prefix = rawPrefix === null ? undefined : normalizeSkillSlug(rawPrefix);
   if (
     rawPrefix !== null &&
@@ -1476,7 +1568,18 @@ export async function listSkillsV1Handler(ctx: ActionCtx, request: Request) {
     result = (await ctx.runQuery(api.skills.listPublicTrendingPage, {
       limit,
       nonSuspiciousOnly: nonSuspiciousOnly || undefined,
+      ...(categorySlug ? { categorySlug } : {}),
     })) as ListSkillsResult;
+  } else if (categorySlug) {
+    // Reuse the site’s bounded, index-backed category browse, not a filter on one unscoped API page.
+    const { page, nextCursor } = await ctx.runQuery(api.skills.listPublicPageV4, {
+      categorySlug,
+      cursor,
+      numItems: limit,
+      sort: toPublicListSort(sort),
+      nonSuspiciousOnly: nonSuspiciousOnly || undefined,
+    });
+    result = { items: page, nextCursor };
   } else {
     const pageResult = (await ctx.runQuery(api.skills.listPublicApiPageV1, {
       cursor,
@@ -1515,6 +1618,7 @@ export async function listSkillsV1Handler(ctx: ActionCtx, request: Request) {
       displayName: item.skill.displayName,
       summary: item.skill.summary ?? null,
       description: parsed?.description ?? null,
+      categories: resolveStoredSkillCategories(item.skill),
       topics: item.skill.topics,
       tags,
       stats: item.skill.stats,
@@ -1539,7 +1643,7 @@ export async function listSkillsV1Handler(ctx: ActionCtx, request: Request) {
   });
 
   const responseHeaders =
-    sort === "trending" && getRuntimeRolloutCapabilities().skillsSh.runtimeEnabled
+    sort === "trending" && !categorySlug && getRuntimeRolloutCapabilities().skillsSh.runtimeEnabled
       ? mergeHeaders(rate.headers, {
           Deprecation: "true",
           Link: `<${ApiRoutes.trending}?kind=skills>; rel="successor-version"`,

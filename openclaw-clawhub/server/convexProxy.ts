@@ -29,6 +29,7 @@ import {
 } from "../convex/lib/skillZip";
 import { VERIFIED_CLIENT_IP_HEADER } from "../convex/lib/verifiedClientIp";
 import { convexDeploymentName, resolveConvexSiteUrl } from "../src/lib/convexDeploymentUrl";
+import { isHostedVercelRuntime, trustedVercelClientIp } from "./vercelIngress";
 
 const ARCHIVE_MANIFEST_REQUEST_HEADER = "x-clawhub-archive-manifest";
 const ARCHIVE_MANIFEST_MAX_AGE_MS = 60_000;
@@ -140,6 +141,21 @@ export async function proxyConvexRequest(
   }
 
   const requestUrl = getRequestURL(event);
+  // The website cannot see HttpOnly cookies. Choose its read before contacting the registry:
+  // public discovery uses the byte-free inventory; credentialed viewers retain their authorized
+  // detail read. Explicit API requests for the public inventory are never rewritten.
+  if (
+    event.req.method === "GET" &&
+    requestUrl.pathname.startsWith("/api/v1/packages/") &&
+    requestUrl.searchParams.get("view") === "website-template"
+  ) {
+    requestUrl.searchParams.set(
+      "view",
+      event.req.headers.has("authorization") || event.req.headers.has("cookie")
+        ? "template-detail"
+        : "template-inventory",
+    );
+  }
   const target = buildConvexProxyTarget(`${requestUrl.pathname}${requestUrl.search}`, env);
   const stagingFrontend = isFrontendEnvironment(env, "staging");
   const stagingTarget = new URL(target).origin === STAGING_CONVEX_SITE_ORIGIN;
@@ -159,8 +175,7 @@ export async function proxyConvexRequest(
   }
   const isArchiveRequest = isArchivePath(new URL(target).pathname);
   let archiveRequestToken: string | undefined;
-  const isVercelRuntime = env.VERCEL_ENV === "production" || env.VERCEL_ENV === "preview";
-  if (isArchiveRequest || isVercelRuntime) {
+  if (isArchiveRequest || isHostedVercelRuntime(env.VERCEL_ENV)) {
     try {
       archiveRequestToken = await dependencies.getArchiveRequestToken();
     } catch {
@@ -170,13 +185,7 @@ export async function proxyConvexRequest(
       });
     }
   }
-  // Vercel overwrites this header at ingress. Never forward a visitor's chosen
-  // ClawHub IP/identity headers, including when running outside Vercel.
-  const clientIp = isVercelRuntime
-    ? (
-        event.req.headers.get("x-vercel-forwarded-for") ?? event.req.headers.get("x-forwarded-for")
-      )?.trim()
-    : undefined;
+  const clientIp = trustedVercelClientIp(event.req.headers, env.VERCEL_ENV);
   const proxied = await proxyRequest(event, target, {
     fetchOptions: {
       headers: {

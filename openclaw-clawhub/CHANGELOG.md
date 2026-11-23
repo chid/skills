@@ -2,9 +2,54 @@
 
 ## Unreleased
 
+- Link previews: release the rendered image and renderer after PNG generation, including when rendering fails.
+
+- Browser tests: start the local preview on `PLAYWRIGHT_PORT` so custom-port runs probe the same server they launch.
+
+- Developer workers: keep shutdown handling with the worker runner when it loads environment files, so an unrelated worktree handler cannot exit first.
+
+- Skill details: keep one README request active across equivalent live updates and render its first response instead of discarding it and fetching again.
+
+- Skill diffs: release Monaco editors and text models in the correct order when switching files or leaving the diff view, preventing model-disposal errors without retaining stale models.
+
+- CLI: remove temporary package-publish directories when preparation fails, including a rejected package version. Caller-owned source directories are preserved.
+
+- CI: keep independent Testbox sessions on the same branch running when another session starts. Repeated runs for the same Testbox still cancel the earlier run.
+
+- Skill reports: a missing skill, a blank reason, and the open-report limit return "Skill not found", "Report reason required.", or "Report limit reached. Please wait for moderation before reporting more." instead of a server failure.
+
+- Templates: the package security API now links a Template release to its Template security-audit page (`/<publisher>/templates/<name>/security-audit`). It used to return the plugin audit address, so OpenClaw opened a Template's audit under `/plugins/`. Plugin links are unchanged.
+- CLI: list skill files in stable path order before publish, so the uploaded file list no longer follows the local filesystem's directory order.
+
+- Agent Skills download: an archive with no SKILL.md returns "Skill archive is missing SKILL.md. Ask the publisher to publish a version containing SKILL.md." instead of a server failure.
+
+- Templates: ClawHub now lists each Template under one of ten categories: Engineering, Operations, Household, Entertainment, Travel, Productivity, Research, Health, Sales, and Product. Household and Entertainment are new; Personal, Governance, Finance, and People are removed. A Template takes the first category its `CLAW.md` declares and ClawHub ignores the rest. If that category is missing or no longer exists, ClawHub classifies the Template instead of rejecting the publish, so every published Template still republishes unchanged. `categories` in API responses stays an array, and `category=personal`, `governance`, `finance`, and `people` still work as list and search filters for the Templates that store them.
+
+- Skill reads: invalid UTF-8 in a skill file is a client error for the readme, skill card, and file text. The message stays "File is not valid UTF-8 text".
+
+- Skill publishing: keep manually edited or cleared changelogs when an earlier preview finishes generating.
+
+- Fix Official directory pagination mixing older search results into a new search or ending a newer page's loading state early.
+
+## 0.27.0 - 2026-11-17
+
+- Scan reports: `clawhub scan download <skill> --version <version>` now returns a report when a skill version's publication checks failed before a verdict. It used to answer "Scan results not found". The archive says the scan failed with no safety verdict, lists the check states and whether a retry is waiting, and says to remove Python bytecode when that stopped the scan. Worker errors are not included. Plugin versions are unchanged.
+
+- CLI: add `clawhub skill publication <skill> --version <version>`. It prints the owner-only publication stage for that exact skill version, including whether a retry is already waiting and how to download a stored scan report. A completed publication does not claim the skill is currently visible.
+
+- Package publish: a missing uploaded package tarball is a client error. The message stays "Package tarball upload no longer exists".
+
+- Skill reads: a missing stored skill file is a client error for the readme, skill card, file text, and publish preview text. The message stays "File missing in storage".
+
+- Plugin Inspector: stop storing the `package-json-missing` and `package-openclaw-entry-missing` findings for bundle plugins. A configuration-only Codex, Claude or Cursor bundle has no native package metadata, so a scan no longer shows it a warning that cannot apply (#4754). Nightly findings already stored for a release clear when that release is next scanned; a finding stored at publish time stays.
+
 - Catalog: keep package search versions aligned with the current release when editing metadata on packages with stale version summaries. Package mutations now rely on the shared trigger to refresh search projections.
 
+- Skill publish: a bad upload ticket is a client error. The messages stay "Skill upload ticket is missing, used, or expired", "Uploaded file does not match its skill upload ticket", and "Skill upload ticket does not match this publish".
+
 - Scanning: reuse the shared subprocess runner for legacy pre-publication scanners, bounding captured output to 32 MiB stdout and 1 MiB stderr while preserving scanner verdict exit codes.
+
+- CLI: add `clawhub package audit <name> --version <version>`. It prints the stored A.I.G, SkillSpector, and LLM findings for that exact version, including an A.I.G message that also has a title and the stored LLM explanation. Code plugins also show stored Endor dependency reachability. A missing report is not a clean scan. Source snippets are not printed. It does not change publication or download checks.
 
 ## 0.26.0 - 2026-11-12
 

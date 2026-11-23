@@ -8,7 +8,7 @@ import {
   cmdUndeleteSkill,
   cmdUnhideSkill,
 } from "./cli/commands/delete.js";
-import { cmdInspect, cmdVerifySkill } from "./cli/commands/inspect.js";
+import { cmdInspect, cmdSkillPublication, cmdVerifySkill } from "./cli/commands/inspect.js";
 import { cmdMergeSkill, cmdRenameSkill, cmdSetSkillTag } from "./cli/commands/ownership.js";
 import {
   cmdDeletePackage,
@@ -17,6 +17,7 @@ import {
   cmdExplorePackages,
   cmdGetPackageTrustedPublisher,
   cmdInspectPackage,
+  cmdPackageAudit,
   cmdPackageModerationStatus,
   cmdPackageMigrationStatus,
   cmdPackagePublication,
@@ -44,7 +45,7 @@ import {
   cmdUnpin,
   cmdUpdate,
 } from "./cli/commands/skills.js";
-import { cmdStarSkill } from "./cli/commands/star.js";
+import { cmdStarSkill, cmdUnstarSkill } from "./cli/commands/star.js";
 import { cmdSync } from "./cli/commands/sync.js";
 import {
   cmdTransferAccept,
@@ -53,7 +54,6 @@ import {
   cmdTransferReject,
   cmdTransferRequest,
 } from "./cli/commands/transfer.js";
-import { cmdUnstarSkill } from "./cli/commands/unstar.js";
 import {
   createGlobalOptsAction,
   resolveGlobalOpts as resolveGlobalOptsFromOptions,
@@ -169,6 +169,29 @@ async function resolveGlobalOpts(): Promise<GlobalOpts> {
 }
 
 const withGlobalOpts = createGlobalOptsAction(resolveGlobalOpts);
+
+function configureSkillPublish(command: Command) {
+  command
+    .argument("<path>", "Skill folder path")
+    .option("--slug <slug>", "Published skill URL name")
+    .option("--name <name>", "Display name")
+    .option("--owner <handle>", "Publish under an org/user publisher handle")
+    .option("--source-owner <handle>", "Source owner handle when migrating an existing skill")
+    .option("--migrate-owner", "Move an existing skill to the selected owner when republishing")
+    .option("--version <version>", "Explicit version (defaults to 1.0.0 or next patch)")
+    .option("--fork-of <slug[@version]>", "Mark as a fork of an existing skill")
+    .option("--changelog <text>", "Changelog text")
+    .option("--tags <tags>", "Comma-separated tags", "latest")
+    .option("--categories <slugs>", "Comma-separated category slugs")
+    .option("--topics <topics>", "Comma-separated topics")
+    .option("--dry-run", "Preview without publishing")
+    .option("--json", "Output JSON")
+    .option("--source-repo <repo>", "GitHub source repository")
+    .option("--source-commit <sha>", "GitHub source commit")
+    .option("--source-ref <ref>", "GitHub source ref")
+    .option("--source-path <path>", "Path to the skill within the source repository")
+    .action(withGlobalOpts((opts, folder, options) => cmdPublish(opts, folder, options)));
+}
 
 function isInputAllowed() {
   const globalFlags = program.opts<{ input?: boolean }>();
@@ -313,27 +336,9 @@ registerCommand(program, ["inspect"])
   .option("--json", "Output JSON")
   .action(withGlobalOpts((opts, slug, options) => cmdInspect(opts, slug, options)));
 
-registerCommand(program, ["publish"])
-  .description("Legacy alias: publish a skill from folder")
-  .argument("<path>", "Skill folder path")
-  .option("--slug <slug>", "Published skill URL name")
-  .option("--name <name>", "Display name")
-  .option("--owner <handle>", "Publish under an org/user publisher handle")
-  .option("--source-owner <handle>", "Source owner handle when migrating an existing skill")
-  .option("--migrate-owner", "Move an existing skill to the selected owner when republishing")
-  .option("--version <version>", "Explicit version (defaults to 1.0.0 or next patch)")
-  .option("--fork-of <slug[@version]>", "Mark as a fork of an existing skill")
-  .option("--changelog <text>", "Changelog text")
-  .option("--tags <tags>", "Comma-separated tags", "latest")
-  .option("--categories <slugs>", "Comma-separated category slugs")
-  .option("--topics <topics>", "Comma-separated topics")
-  .option("--dry-run", "Preview without publishing")
-  .option("--json", "Output JSON")
-  .option("--source-repo <repo>", "GitHub source repository")
-  .option("--source-commit <sha>", "GitHub source commit")
-  .option("--source-ref <ref>", "GitHub source ref")
-  .option("--source-path <path>", "Path to the skill within the source repository")
-  .action(withGlobalOpts((opts, folder, options) => cmdPublish(opts, folder, options)));
+configureSkillPublish(
+  registerCommand(program, ["publish"]).description("Legacy alias: publish a skill from folder"),
+);
 
 const scanCmd = registerCommand(program, ["scan"])
   .description("Run or download ClawHub scan reports")
@@ -413,27 +418,9 @@ registerCommand(program, ["unhide"])
   );
 
 const skill = registerCommandGroup(program, ["skill"]).description("Manage published skills");
-registerCommand(skill, ["skill", "publish"])
-  .description("Publish a skill from folder")
-  .argument("<path>", "Skill folder path")
-  .option("--slug <slug>", "Published skill URL name")
-  .option("--name <name>", "Display name")
-  .option("--owner <handle>", "Publish under an org/user publisher handle")
-  .option("--source-owner <handle>", "Source owner handle when migrating an existing skill")
-  .option("--migrate-owner", "Move an existing skill to the selected owner when republishing")
-  .option("--version <version>", "Explicit version (defaults to 1.0.0 or next patch)")
-  .option("--fork-of <slug[@version]>", "Mark as a fork of an existing skill")
-  .option("--changelog <text>", "Changelog text")
-  .option("--tags <tags>", "Comma-separated tags", "latest")
-  .option("--categories <slugs>", "Comma-separated category slugs")
-  .option("--topics <topics>", "Comma-separated topics")
-  .option("--dry-run", "Preview without publishing")
-  .option("--json", "Output JSON")
-  .option("--source-repo <repo>", "GitHub source repository")
-  .option("--source-commit <sha>", "GitHub source commit")
-  .option("--source-ref <ref>", "GitHub source ref")
-  .option("--source-path <path>", "Path to the skill within the source repository")
-  .action(withGlobalOpts((opts, folder, options) => cmdPublish(opts, folder, options)));
+configureSkillPublish(
+  registerCommand(skill, ["skill", "publish"]).description("Publish a skill from folder"),
+);
 
 registerCommand(skill, ["skill", "verify"])
   .description("Verify a published skill using ClawHub security evidence")
@@ -443,6 +430,15 @@ registerCommand(skill, ["skill", "verify"])
   .option("--card", "Output generated skill-card.md Markdown")
   .addOption(new Option("--json", "Output JSON").hideHelp())
   .action(withGlobalOpts((opts, slug, options) => cmdVerifySkill(opts, slug, options)));
+
+registerCommand(skill, ["skill", "publication"])
+  .description("Show the publication stage of one exact skill version")
+  .argument("<skill>", "Skill ref, for example @owner/slug")
+  .requiredOption("--version <version>", "Exact skill version")
+  .option("--json", "Output JSON")
+  .action(
+    withGlobalOpts((opts, skillRef, options) => cmdSkillPublication(opts, skillRef, options)),
+  );
 
 registerCommand(skill, ["skill", "tag"])
   .description("Point a skill tag at an existing version")
@@ -616,6 +612,16 @@ registerCommand(packageCmd, ["package", "moderation-status"])
   .argument("<name>", "Package name")
   .option("--json", "Output JSON")
   .action(withGlobalOpts((opts, name, options) => cmdPackageModerationStatus(opts, name, options)));
+
+registerCommand(packageCmd, ["package", "audit"])
+  .description("Show stored security findings for one exact package version")
+  .argument("<name>", "Package name")
+  .requiredOption("--version <version>", "Exact package version")
+  .option("--json", "Output JSON")
+  .action(async (name, options) => {
+    const opts = await resolveGlobalOpts();
+    await cmdPackageAudit(opts, name, options);
+  });
 
 registerCommand(packageCmd, ["package", "publication"])
   .description("Show whether an exact package version is published, pending, failed, or absent")
@@ -907,6 +913,7 @@ applyCommandHelpGroups(packageCmd, {
   transfer: "Moderation:",
   report: "Moderation:",
   "moderation-status": "Moderation:",
+  audit: "Operations:",
   publication: "Operations:",
   readiness: "Operations:",
   "migration-status": "Operations:",

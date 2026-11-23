@@ -7,6 +7,11 @@ import { describe, expect, it } from "vitest";
 // the function runs uncached. Constructing the ArkType schemas costs roughly 0.4 s, so modules
 // that serve reads must reach them only through `await import()` in the paths that validate.
 const READ_PATH_MODULES = [
+  "convex/githubImport.ts",
+  "convex/githubSkillSync.ts",
+  "convex/lib/githubImport.ts",
+  "convex/lib/githubSkillSync.ts",
+  "convex/lib/skillPresentationBackfill.ts",
   "convex/packageReadHttp.ts",
   "convex/packages.ts",
   "convex/publishAttempts.ts",
@@ -65,5 +70,36 @@ describe("schema validation library imports", () => {
       file.includes("node_modules/arktype/"),
     );
     expect(chain?.[0]).toBe("convex/httpApiV1/packagesV1.ts");
+  }, 60_000);
+});
+
+const HASH_ONLY_MODULES = [
+  "convex/catalogFeed.ts",
+  "convex/managedMcp.ts",
+  "convex/pluginCategoryRefresh.ts",
+  "convex/promotionsFeed.ts",
+  "convex/skillPresentationBackfill.ts",
+  "convex/lib/packageClawpackPublish.ts",
+];
+
+describe("hash-only archive imports", () => {
+  it.each(HASH_ONLY_MODULES)(
+    "%s does not statically import the archive parser",
+    async (entry) => {
+      const chain = await staticImportChainTo(
+        entry,
+        (file) => file === "packages/clawhub/src/clawpack.ts",
+      );
+      expect(chain, `static import chain: ${chain?.join(" -> ")}`).toBeNull();
+    },
+    60_000,
+  );
+
+  it("detects an archive parsing consumer", async () => {
+    const chain = await staticImportChainTo(
+      "convex/lib/templateDisplayArchive.ts",
+      (file) => file === "packages/clawhub/src/clawpack.ts",
+    );
+    expect(chain?.[0]).toBe("convex/lib/templateDisplayArchive.ts");
   }, 60_000);
 });

@@ -64,7 +64,7 @@ const {
 } = await import("./lib/githubActionsOidc");
 const { verifyOpenClawPublishAuthorization } = await import("./lib/openClawPublishAuthorization");
 const { buildBundleFingerprint } = await import("./lib/skillCards");
-const { sha256Hex } = await import("./lib/clawpack");
+const { sha256Hex } = await import("./lib/hash");
 const { publishVersionForUser } = await import("./skills");
 const { contentDispositionAttachment } = await import("./httpApiV1/shared");
 const { __handlers } = await import("./httpApiV1");
@@ -941,6 +941,68 @@ describe("httpApiV1 handlers", () => {
     expect(readme).toContain("`clawscan.json`: final ClawScan verdict");
     expect(Object.keys(entries)).not.toContain("virustotal.json");
     expect(Object.keys(entries)).not.toContain("static-analysis.json");
+  });
+
+  it("downloads a no-verdict report when publication checks failed", async () => {
+    mockApiTokenUser("users:owner", "user");
+    const failed = (guidance: string, retrying: boolean) => ({
+      ok: true,
+      scanId: "skill:held-skill:1.0.0",
+      status: "failed",
+      sourceKind: "published",
+      update: false,
+      writtenBack: false,
+      artifact: { kind: "skill", slug: "held-skill", version: "1.0.0" },
+      report: { aig: null, clawscan: null, endor: null, skillspector: null },
+      publication: {
+        stage: "checks_failed",
+        retrying,
+        checks: { trufflehog: "clean", clawscan: "failed" },
+        guidance,
+      },
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    const download = async (guidance: string, retrying: boolean) => {
+      const runQuery = vi.fn(async (_query: unknown, args: Record<string, unknown>) =>
+        isRateLimitArgs(args) ? okRate() : failed(guidance, retrying),
+      );
+      const response = await __handlers.skillScanGetRouterV1Handler(
+        makeCtx({ runQuery }),
+        new Request("https://example.com/api/v1/skills/-/scan/download/held-skill?version=1.0.0"),
+      );
+      expect(response.status).toBe(200);
+      return unzipSync(new Uint8Array(await response.arrayBuffer()));
+    };
+
+    const entries = await download("scanner_incomplete", false);
+    expect(Object.keys(entries).sort()).toEqual(["README.md", "manifest.json", "publication.json"]);
+    const readme = strFromU8(entries["README.md"]);
+    expect(readme).toContain("Status: failed (no safety verdict)");
+    expect(readme).toContain("This is not a finding against the submitted files.");
+    expect(readme).toContain("Secret check: clean");
+    expect(readme).toContain("Security check: failed");
+    expect(readme).toContain("ClawHub will not retry this version on its own.");
+    expect(readme).not.toContain("ClawScan is the primary security verdict");
+    expect(JSON.parse(strFromU8(entries["manifest.json"]))).toMatchObject({
+      status: "failed",
+      writtenBack: false,
+    });
+    expect(JSON.parse(strFromU8(entries["publication.json"]))).toEqual({
+      stage: "checks_failed",
+      retrying: false,
+      checks: { trufflehog: "clean", clawscan: "failed" },
+      guidance: "scanner_incomplete",
+    });
+
+    const retrying = strFromU8((await download("scanner_incomplete", true))["README.md"]);
+    expect(retrying).toContain("Another check attempt is already waiting.");
+    expect(retrying).not.toContain("ClawHub will not retry");
+
+    // A retry cannot pass while the bytecode is still packaged.
+    const bytecode = strFromU8((await download("remove_python_bytecode", true))["README.md"]);
+    expect(bytecode).toContain("Remove `.pyc`, `.pyo`, and `.pyd` files");
+    expect(bytecode).not.toContain("Another check attempt");
   });
 
   it("includes the bounded Endor summary in stored plugin report downloads", async () => {
@@ -10933,9 +10995,6 @@ describe("httpApiV1 handlers", () => {
       categories: [],
     };
     const runQuery = vi.fn((_, args: Record<string, unknown>) => {
-      if (args.category) {
-        return args.category === "channels" ? [category] : [];
-      }
       const page = args.highlightedOnly
         ? [featured]
         : args.sort === "trending"
@@ -11003,7 +11062,6 @@ describe("httpApiV1 handlers", () => {
       updatedAt: 200,
     });
     const runQuery = vi.fn((_, args: Record<string, unknown>) => {
-      if (args.category) return [];
       const page = args.highlightedOnly
         ? [shared]
         : args.sort === "trending"
@@ -15549,6 +15607,91 @@ describe("httpApiV1 handlers", () => {
         occurredAt: expect.any(Number),
       },
     );
+  });
+
+  it("returns a large package ZIP without an extra response buffer slice", async () => {
+    vi.stubEnv("TRUST_FORWARDED_IPS", "true");
+    vi.stubEnv("CLAWHUB_DOWNLOAD_METRICS_PAUSED", "");
+    // Inert, incompressible data exercises the response-copy peak after ZIP hashing.
+    const payload = new Uint8Array(20 * 1024 * 1024);
+    let seed = 1;
+    for (let i = 0; i < payload.length; i++) {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      payload[i] = seed & 255;
+    }
+    const runQuery = makePackageDownloadQuery({
+      makeFiles: () => [
+        {
+          path: "assets/inert.bin",
+          size: payload.length,
+          sha256: "a".repeat(64),
+          storageId: "storage:payload",
+          contentType: "application/octet-stream",
+        },
+      ],
+    });
+    const originalSlice = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "slice")
+      ?.value as ArrayBuffer["slice"];
+    let responsePhase = false;
+    const runMutation = vi.fn(async (mutation: unknown) => {
+      if (getFunctionName(mutation as never) === "downloadMetrics:recordDownloadMetricInternal") {
+        responsePhase = true;
+      }
+      return okRate();
+    });
+    const responseCopies: number[] = [];
+    const slice = vi.spyOn(ArrayBuffer.prototype, "slice").mockImplementation(function (
+      this: ArrayBuffer,
+      start = 0,
+      end?: number,
+    ) {
+      const result = originalSlice.call(this, start, end);
+      if (responsePhase && result.byteLength >= payload.length) {
+        responseCopies.push(result.byteLength);
+      }
+      return result;
+    });
+    const chunks: Uint8Array[] = [];
+    let response: Response;
+    try {
+      response = await __handlers.packagesGetRouterV1Handler(
+        makeCtx({
+          runQuery,
+          runMutation,
+          storage: { get: vi.fn(async () => new Blob([payload])) },
+        }),
+        new Request("https://example.com/api/v1/packages/demo-plugin/download", {
+          headers: { "cf-connecting-ip": "203.0.113.20" },
+        }),
+      );
+      // Convex drains the body after the handler returns. Observe that phase, too.
+      const reader = response.body!.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+    } finally {
+      slice.mockRestore();
+    }
+    expect(response.status).toBe(200);
+    expect(responsePhase).toBe(true);
+    const bytes = Buffer.concat(chunks);
+    const hash = await sha256Hex(bytes);
+    // Pin the pre-optimization deterministic ZIP, not just self-consistent headers.
+    expect(hash).toBe("00133aceb9fa3c9d2a778250d7c45c199d9fd6a412ddfb9d741021da987473be");
+    expect(response.headers.get("etag")).toBe(`"sha256:${hash}"`);
+    expect(response.headers.get("digest")).toBe(
+      `sha-256=${Buffer.from(hash, "hex").toString("base64")}`,
+    );
+    expect(response.headers.get("x-clawhub-artifact-sha256")).toBe(hash);
+    expect(response.headers.get("x-clawhub-artifact-type")).toBe("legacy-plugin-zip");
+    expect(Buffer.compare(unzipSync(bytes)["package/assets/inert.bin"], payload)).toBe(0);
+    expect(responseCopies).toEqual([]);
+    expect(Math.max(...chunks.map((chunk) => chunk.byteLength))).toBeLessThanOrEqual(64 * 1024);
+    expect(response.headers.get("content-length")).toBe(String(bytes.byteLength));
   });
 
   it("package download metrics prefer API token user identity over IP", async () => {

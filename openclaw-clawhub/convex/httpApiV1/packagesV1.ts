@@ -38,10 +38,9 @@ import {
   PublishTokenMintRequestSchema,
   parseArk,
 } from "clawhub-schema";
-import { isTemplateCategorySlug, isPluginCategorySlug } from "clawhub-schema/catalogMetadata";
+import { isPluginCategorySlug, isTemplateCategoryFilterSlug } from "clawhub-schema/catalogMetadata";
 import { PACKAGE_CATEGORY_BATCH_LIMIT } from "clawhub-schema/packageLimits";
 import { ApiRoutes } from "clawhub-schema/routes";
-import { formatSecurityAuditOverview, aggregateAuditVerdict } from "clawhub-schema/securityAudit";
 import { normalizeContentType } from "clawhub-schema/textFiles";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -55,9 +54,9 @@ import {
   compareCatalogItemsForSort,
   compareCatalogSearchEntries,
   encodePluginCatalogCursor,
-  ensureCatalogSourcePage,
   finalizeCatalogSource,
   initCatalogSource,
+  mergeCatalogSources,
   type CatalogSourceCursorState,
   type PackagePageCursorState,
   type PluginCatalogCursorState,
@@ -65,7 +64,7 @@ import {
   type UnifiedCatalogCursorState,
 } from "../lib/catalogPage";
 import { recordCatalogSearchObservation } from "../lib/catalogSearchObservations";
-import { parseClawPack, sha256Base64, sha256Hex } from "../lib/clawpack";
+import { parseClawPack, sha256Base64 } from "../lib/clawpack";
 import { areDownloadMetricsPaused } from "../lib/downloadMetricsSwitch";
 import { runActionRef, runMutationRef, runQueryRef } from "../lib/functionRefs";
 import {
@@ -73,11 +72,12 @@ import {
   GitHubActionsOidcJwksUnavailableError,
   verifyGitHubActionsTrustedPublishJwt,
 } from "../lib/githubActionsOidc";
+import { sha256Hex } from "../lib/hash";
 import { corsHeaders, mergeHeaders } from "../lib/httpHeaders";
 import { applyRateLimit } from "../lib/httpRateLimit";
 import { verifyOpenClawPublishAuthorization } from "../lib/openClawPublishAuthorization";
 import { streamClawPackRelease } from "../lib/packageArchiveHttp";
-import { getPackageReleaseArtifactSha256 } from "../lib/packageArtifacts";
+import { toReleaseArtifact } from "../lib/packageArtifacts";
 import {
   assertClawPackPublicationIdentity,
   buildPackagePublishRequestFromClawPack,
@@ -91,19 +91,15 @@ import {
   readPackageVersionForRequest,
   resolvePackageTags,
 } from "../lib/packageHttpRead";
+import { tryNormalizePackageName } from "../lib/packageReadName";
 import {
   toPackageMetadataResponse,
   toPackageVersionResponse,
-  toReleaseArtifact,
   type PublicPackageDocLike,
   type ReleaseLike,
 } from "../lib/packageReadProjection";
-import { tryNormalizePackageName } from "../lib/packageRegistry";
-import {
-  getPackageDownloadSecurityBlock,
-  getPackageTrustReasons,
-  resolvePackageReleaseScanStatus,
-} from "../lib/packageSecurity";
+import { toPackageReleaseSecurityResponse } from "../lib/packageReleaseSecurityResponse";
+import { getPackageDownloadSecurityBlock } from "../lib/packageSecurity";
 import { readInitialPublicPluginPage } from "../lib/pluginBrowseRead";
 import { getPluginBrowseSnapshotKind } from "../lib/pluginBrowseSnapshot";
 import { getPluginDiscoveryCategories } from "../lib/pluginDiscovery";
@@ -121,14 +117,16 @@ import {
   getPublicSkillVersionDownloadBlock,
   getSkillFileModerationInfoFromSkill,
 } from "../lib/skillFileAccess";
-import { isMacJunkPath } from "../lib/skills";
 import type { PublicSkillVersionSelection } from "../lib/skills/publicVersions";
+import { isMacJunkPath } from "../lib/skills/skillMarkdown";
 import {
   buildDeterministicPackageZip,
   buildMergedExportZip,
   validateFilePath,
   type MergedExportManifestEntry,
 } from "../lib/skillZip";
+import { readBoundedPackageBlob } from "../lib/storageText";
+import { isTemplateDetailRequest, templateDetailViewResponse } from "../lib/templateDetailView";
 import { toPublicPackageFamily } from "../lib/templateStorage";
 import { generateToken, hashToken } from "../lib/tokens";
 import { managedMcpV1Handler } from "./managedMcpV1";
@@ -343,8 +341,8 @@ function resolvePluginCategoryFilter(value: string | undefined): PluginCategoryS
 
 function resolvePackageCategoryFilter(value: string | undefined, family: string | undefined) {
   if (!value) return undefined;
-  if (family === "template")
-    return value === "other" || isTemplateCategorySlug(value) ? value : undefined;
+  // Includes the removed slugs that unrewritten listings and released clients still use.
+  if (family === "template") return isTemplateCategoryFilterSlug(value) ? value : undefined;
   return resolvePluginCategoryFilter(value);
 }
 
@@ -588,64 +586,6 @@ function getReleaseSecurityBlock(release: ReleaseLike) {
   return getPackageDownloadSecurityBlock(release);
 }
 
-function toPackageReleaseSecurityResponse(params: {
-  request: Request;
-  pkg: PublicPackageDocLike;
-  release: ReleaseLike;
-}) {
-  const scanStatus = resolvePackageReleaseScanStatus(params.release);
-  const artifactSha256 = getPackageReleaseArtifactSha256(params.release);
-  const packageBlockedFromDownload = params.pkg.publicDownloadBlocked === true;
-  const reasons = getPackageTrustReasons(params.release, scanStatus);
-  if (packageBlockedFromDownload) reasons.push("package:malicious");
-  return {
-    overview: formatSecurityAuditOverview({ llmAnalysis: params.release.llmAnalysis }),
-    verdict: aggregateAuditVerdict(params.release),
-    securityAuditUrl: buildPackageSecurityAuditUrl(
-      params.request,
-      params.pkg.name,
-      params.release.version,
-    ),
-    package: {
-      name: params.pkg.name,
-      displayName: params.pkg.displayName,
-      family: toPublicPackageFamily(params.pkg.family),
-    },
-    release: {
-      releaseId: params.release._id,
-      version: params.release.version,
-      artifactKind: params.release.artifactKind ?? null,
-      ...(artifactSha256 ? { artifactSha256 } : {}),
-      ...(params.release.npmIntegrity ? { npmIntegrity: params.release.npmIntegrity } : {}),
-      ...(params.release.npmShasum ? { npmShasum: params.release.npmShasum } : {}),
-      ...(params.release.npmTarballName ? { npmTarballName: params.release.npmTarballName } : {}),
-      createdAt: params.release.createdAt,
-      ...(params.release.endorAnalysis ? { endorAnalysis: params.release.endorAnalysis } : {}),
-    },
-    trust: {
-      scanStatus,
-      moderationState: params.release.manualModeration?.state ?? null,
-      blockedFromDownload:
-        packageBlockedFromDownload || getPackageDownloadSecurityBlock(params.release) !== null,
-      reasons,
-      pending: scanStatus === "pending" || scanStatus === "not-run",
-      // Staleness came only from retired VirusTotal telemetry; kept for API shape.
-      stale: false,
-    },
-  };
-}
-
-function buildPackageSecurityAuditUrl(request: Request, packageName: string, version: string) {
-  const [scope, scopedName] = packageName.split("/");
-  const path =
-    scope?.startsWith("@") && scopedName
-      ? `/${encodeURIComponent(scope.slice(1))}/plugins/${encodeURIComponent(scopedName)}/security-audit`
-      : `/plugins/${encodeURIComponent(packageName)}/security-audit`;
-  const url = new URL(path, publicApiOrigin(request));
-  url.searchParams.set("version", version);
-  return url.toString();
-}
-
 function encodePackagePath(name: string) {
   return name
     .split("/")
@@ -689,6 +629,8 @@ function releaseArtifactUrls(request: Request, packageName: string, release: Rel
 type CatalogListItem = PackageListItem & {
   ownerOfficial?: boolean;
 };
+
+type CatalogListPage = { page: CatalogListItem[]; isDone: boolean; continueCursor: string };
 
 type PluginOverviewItem = CatalogListItem & {
   featured?: boolean;
@@ -1343,12 +1285,11 @@ async function listPackages(
     const unifiedListSort = recommendedFallback ?? effectiveSort;
     const packageSource = initCatalogSource<CatalogListItem>(decodedCursor.packages);
     const skillSource = initCatalogSource<CatalogListItem>(decodedCursor.skills);
-    const pageSize = limit;
-    const items: CatalogListItem[] = [];
-
-    while (items.length < limit) {
-      const [packageCandidate, skillCandidate] = await Promise.all([
-        ensureCatalogSourcePage(packageSource, pageSize, async (pageCursor, numItems) => {
+    const items = await mergeCatalogSources({
+      limit,
+      left: {
+        source: packageSource,
+        fetchPage: async (pageCursor, numItems) => {
           const result = await runQueryRef<{
             page: CatalogListItem[];
             isDone: boolean;
@@ -1370,8 +1311,11 @@ async function listPackages(
             isDone: result.isDone,
             continueCursor: result.continueCursor ?? "",
           };
-        }),
-        ensureCatalogSourcePage(skillSource, pageSize, async (pageCursor, numItems) => {
+        },
+      },
+      right: {
+        source: skillSource,
+        fetchPage: async (pageCursor, numItems) => {
           const result = await runQueryRef<{
             page: CatalogListItem[];
             isDone: boolean;
@@ -1389,22 +1333,10 @@ async function listPackages(
             isDone: result.isDone,
             continueCursor: result.continueCursor ?? "",
           };
-        }),
-      ]);
-
-      if (!packageCandidate && !skillCandidate) break;
-      if (
-        !skillCandidate ||
-        (packageCandidate &&
-          compareCatalogItemsForSort(packageCandidate, skillCandidate, unifiedListSort) <= 0)
-      ) {
-        items.push(packageCandidate!);
-        packageSource.index += 1;
-      } else {
-        items.push(skillCandidate);
-        skillSource.index += 1;
-      }
-    }
+        },
+      },
+      compare: (a, b) => compareCatalogItemsForSort(a, b, unifiedListSort),
+    });
 
     const nextState = {
       packages: finalizeCatalogSource(packageSource),
@@ -1544,8 +1476,6 @@ async function listPackages(
             : undefined))
         : undefined;
     const pluginListSort = recommendedFallback ?? effectiveSort;
-    const pageSize = limit;
-    const items: CatalogListItem[] = [];
     const fetchPluginPage = async (
       pluginFamily: "code-plugin" | "bundle-plugin",
       pageCursor: string | null,
@@ -1575,40 +1505,26 @@ async function listPackages(
       };
     };
 
-    while (items.length < limit) {
-      const [codePluginCandidate, bundlePluginCandidate] = await Promise.all([
-        options.pluginFamilies.includes("code-plugin")
-          ? ensureCatalogSourcePage(codePluginSource, pageSize, (pageCursor, numItems) =>
+    const items = await mergeCatalogSources({
+      limit,
+      left: options.pluginFamilies.includes("code-plugin")
+        ? {
+            source: codePluginSource,
+            fetchPage: (pageCursor, numItems) =>
               fetchPluginPage("code-plugin", pageCursor, numItems),
-            )
-          : Promise.resolve(null),
-        options.pluginFamilies.includes("bundle-plugin")
-          ? ensureCatalogSourcePage(bundlePluginSource, pageSize, (pageCursor, numItems) =>
+          }
+        : null,
+      right: options.pluginFamilies.includes("bundle-plugin")
+        ? {
+            source: bundlePluginSource,
+            fetchPage: (pageCursor, numItems) =>
               fetchPluginPage("bundle-plugin", pageCursor, numItems),
-            )
-          : Promise.resolve(null),
-      ]);
-
-      if (!codePluginCandidate && !bundlePluginCandidate) break;
-      if (
-        !bundlePluginCandidate ||
-        (codePluginCandidate &&
-          ((officialFirst.value
-            ? Number(bundlePluginCandidate.isOfficial) - Number(codePluginCandidate.isOfficial)
-            : 0) ||
-            compareCatalogItemsForSort(
-              codePluginCandidate,
-              bundlePluginCandidate,
-              pluginListSort,
-            )) <= 0)
-      ) {
-        items.push(codePluginCandidate!);
-        codePluginSource.index += 1;
-      } else {
-        items.push(bundlePluginCandidate);
-        bundlePluginSource.index += 1;
-      }
-    }
+          }
+        : null,
+      compare: (a, b) =>
+        (officialFirst.value ? Number(b.isOfficial) - Number(a.isOfficial) : 0) ||
+        compareCatalogItemsForSort(a, b, pluginListSort),
+    });
 
     const nextState = {
       codePlugins: finalizeCatalogSource(codePluginSource),
@@ -2128,13 +2044,14 @@ function mergePluginOverviewItem(
 export async function listPluginOverviewV1Handler(ctx: ActionCtx, request: Request) {
   const rate = await applyRateLimit(ctx, request, "read");
   if (!rate.ok) return rate.response;
+  const previewCursors = parseBooleanQueryParam(
+    new URL(request.url).searchParams,
+    "previewCursors",
+  );
+  if (!previewCursors.ok) return text(previewCursors.message, 400, rate.headers);
 
   const page = async (args: { highlightedOnly?: boolean; sort?: "trending" }) =>
-    await runQueryRef<{
-      page: CatalogListItem[];
-      isDone: boolean;
-      continueCursor: string;
-    }>(ctx, internalRefs.packages.listPageForViewerInternal, {
+    await runQueryRef<CatalogListPage>(ctx, internalRefs.packages.listPageForViewerInternal, {
       ...(args.highlightedOnly || args.sort === "trending"
         ? { families: [...PLUGIN_OVERVIEW_FAMILIES] }
         : {}),
@@ -2148,14 +2065,10 @@ export async function listPluginOverviewV1Handler(ctx: ActionCtx, request: Reque
     page({ highlightedOnly: true }),
     page({ sort: "trending" }),
     ...categories.map((category) =>
-      runQueryRef<CatalogListItem[]>(
-        ctx,
-        internalRefs.packages.listPluginOverviewCategoryInternal,
-        {
-          category: category.slug,
-          numItems: PLUGIN_OVERVIEW_SECTION_SIZE,
-        },
-      ),
+      runQueryRef<CatalogListPage>(ctx, internalRefs.packages.listPluginOverviewCategoryInternal, {
+        category: category.slug,
+        numItems: PLUGIN_OVERVIEW_SECTION_SIZE,
+      }),
     ),
   ]);
   const items = new Map<string, PluginOverviewItem>();
@@ -2165,15 +2078,18 @@ export async function listPluginOverviewV1Handler(ctx: ActionCtx, request: Reque
   for (const [trendingRank, item] of trending.page.entries()) {
     mergePluginOverviewItem(items, item, { trendingRank });
   }
-  for (const [index, result] of categoryPages.entries()) {
+  const overviewCategories = categoryPages.map((result, index) => {
     const category = categories[index];
-    for (const item of result) {
+    for (const item of result.page) {
       mergePluginOverviewItem(items, item, { category: category.slug });
     }
-  }
+    return previewCursors.value && !result.isDone
+      ? { ...category, previewCursor: result.continueCursor }
+      : category;
+  });
 
   const response: ApiV1PluginOverviewResponse = {
-    categories,
+    categories: overviewCategories,
     items: [...items.values()],
   };
   return json(
@@ -3411,6 +3327,23 @@ async function getReleaseForRequest(
   return snapshot?.release ?? null;
 }
 
+function streamPackageZip(zip: Uint8Array) {
+  // A BufferSource body is snapshotted; Convex also copies each stream chunk
+  // into its HTTP transport. Hand it bounded views of the already-hashed ZIP.
+  const chunkBytes = 64 * 1024;
+  let offset = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset < zip.byteLength) {
+        const chunk = zip.subarray(offset, offset + chunkBytes);
+        controller.enqueue(chunk);
+        offset += chunk.byteLength;
+      }
+      if (offset === zip.byteLength) controller.close();
+    },
+  });
+}
+
 async function packageFileResponse(
   ctx: ActionCtx,
   release: ReleaseLike,
@@ -3423,11 +3356,10 @@ async function packageFileResponse(
   const file = resolvePackageFilePath(release, path);
   if (!file) return text("File not found", 404, headers);
   const maxBytes = preview ? MAX_RAW_FILE_BYTES : MAX_PUBLISH_FILE_BYTES;
-  if (file.size > maxBytes) return text("File too large", 413, headers);
-  const blob = await ctx.storage.get(file.storageId);
-  if (!blob) return text("File not found", 404, headers);
+  const result = await readBoundedPackageBlob(ctx, file, maxBytes);
+  if (result.status !== 200) return text(result.message, result.status, headers);
   const responseParams = {
-    blob,
+    blob: result.blob,
     path: file.path,
     contentType: file.contentType,
     sha256: file.sha256,
@@ -4011,7 +3943,11 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
         version: packageSegments[1],
         viewerUserId: viewerUserId ?? undefined,
       },
-    )) as { package: PublicPackageDocLike; version: ReleaseLike } | null;
+    )) as {
+      package: PublicPackageDocLike;
+      version: ReleaseLike;
+      ownerHandle?: string | null;
+    } | null;
     if (!result) return text("Package security not found", 404, rate.headers);
     const parsed = parseArk(
       ApiV1PackageSecurityResponseSchema,
@@ -4019,6 +3955,7 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
         request,
         pkg: result.package,
         release: result.version,
+        ownerHandle: result.ownerHandle,
       }),
       "Package security response",
     );
@@ -4045,6 +3982,13 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
   }
 
   const ownerHandle = getOwnerHandleParam(request);
+  if (
+    !packageSegments.length &&
+    new URL(request.url).searchParams.get("view") === "template-inventory"
+  ) {
+    const { templateInventoryViewResponse } = await import("../lib/templateInventoryView");
+    return templateInventoryViewResponse(ctx, request, normalizedPackageName, rate.headers);
+  }
   const isExactVersionRequest =
     packageSegments[0] === "versions" && packageSegments[1] && packageSegments.length === 2;
   const detail = await readPackageDetailForRequest(
@@ -4052,6 +3996,7 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
     request,
     normalizedPackageName,
     viewerUserId ?? undefined,
+    packageSegments.length === 0 && isTemplateDetailRequest(request),
   );
   const skillDetail = detail?.package
     ? null
@@ -4092,6 +4037,15 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
           await resolveSkillTags(ctx, skillDetail.skill._id, skillDetail.skill.tags),
         ),
         200,
+        rate.headers,
+      );
+    }
+    if (packageDetail?.templateDetail && publicPackage) {
+      return templateDetailViewResponse(
+        ctx,
+        publicPackage,
+        packageOwner,
+        packageDetail.templateDetail,
         rate.headers,
       );
     }
@@ -4412,16 +4366,13 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
     } catch {
       // Best-effort metric path; never fail package downloads.
     }
-    const zipBody = zip.buffer.slice(
-      zip.byteOffset,
-      zip.byteOffset + zip.byteLength,
-    ) as ArrayBuffer;
-    return new Response(new Blob([zipBody], { type: "application/zip" }), {
+    return new Response(streamPackageZip(zip), {
       status: 200,
       headers: mergeHeaders(
         rate.headers,
         {
           "Content-Type": "application/zip",
+          "Content-Length": String(zip.byteLength),
           "Content-Disposition": contentDispositionAttachment(
             `${publicPackage!.name.replaceAll("/", "-")}-${release.version}.zip`,
           ),
@@ -4544,7 +4495,6 @@ export async function npmMirrorGetHandler(ctx: ActionCtx, request: Request) {
 
   const versions = Object.fromEntries(
     releases.map((release) => {
-      const artifact = toReleaseArtifact(release, detail.package!.name);
       const urls = releaseArtifactUrls(request, detail.package!.name, release);
       return [
         release.version,
@@ -4555,8 +4505,8 @@ export async function npmMirrorGetHandler(ctx: ActionCtx, request: Request) {
           dependencies: packageJsonDependencies(release.extractedPackageJson),
           dist: {
             tarball: urls.tarballUrl,
-            integrity: artifact.npmIntegrity,
-            shasum: artifact.npmShasum,
+            integrity: release.npmIntegrity,
+            shasum: release.npmShasum,
           },
         },
       ];

@@ -23,6 +23,7 @@ import { Route as PublishSkillRouteImport } from './routes/publish-skill'
 import { Route as SearchRouteImport } from './routes/search'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as StarsRouteImport } from './routes/stars'
+import { Route as TemplatesRouteRouteImport } from './routes/templates/route'
 import { Route as UploadRouteImport } from './routes/upload'
 import { Route as OwnerSlugRouteImport } from './routes/$owner/$slug'
 import { Route as AuthDocsRouteImport } from './routes/auth/docs'
@@ -41,6 +42,7 @@ import { Route as PluginsPublishRouteImport } from './routes/plugins/publish'
 import { Route as PublishersIndexRouteImport } from './routes/publishers/index'
 import { Route as SkillsIndexRouteImport } from './routes/skills/index'
 import { Route as SkillsPublishRouteImport } from './routes/skills/publish'
+import { Route as TemplatesIndexRouteImport } from './routes/templates/index'
 import { Route as UHandleRouteImport } from './routes/u/$handle'
 import { Route as UserHandleRouteImport } from './routes/user/$handle'
 import { Route as UsersIndexRouteImport } from './routes/users/index'
@@ -135,6 +137,11 @@ const StarsRoute = StarsRouteImport.update({
   path: '/stars',
   getParentRoute: () => rootRouteImport,
 } as any)
+const TemplatesRouteRoute = TemplatesRouteRouteImport.update({
+  id: '/templates',
+  path: '/templates',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const UploadRoute = UploadRouteImport.update({
   id: '/upload',
   path: '/upload',
@@ -224,6 +231,11 @@ const SkillsPublishRoute = SkillsPublishRouteImport.update({
   id: '/skills/publish',
   path: '/skills/publish',
   getParentRoute: () => rootRouteImport,
+} as any)
+const TemplatesIndexRoute = TemplatesIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => TemplatesRouteRoute,
 } as any)
 const UHandleRoute = UHandleRouteImport.update({
   id: '/u/$handle',
@@ -354,6 +366,7 @@ const OwnerSkillsSlugDotwellKnownAgentSkillsIndexDotjsonRoute =
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/templates': typeof TemplatesRouteRouteWithChildren
   '/$slug': typeof SlugRoute
   '/account-banned': typeof AccountBannedRoute
   '/add': typeof AddRoute
@@ -387,6 +400,7 @@ export interface FileRoutesByFullPath {
   '/plugins/': typeof PluginsIndexRoute
   '/publishers/': typeof PublishersIndexRoute
   '/skills/': typeof SkillsIndexRoute
+  '/templates/': typeof TemplatesIndexRoute
   '/users/': typeof UsersIndexRoute
   '/$owner/$slug/security-audit': typeof OwnerSlugSecurityAuditRoute
   '/$owner/$slug/settings': typeof OwnerSlugSettingsRoute
@@ -444,6 +458,7 @@ export interface FileRoutesByTo {
   '/plugins': typeof PluginsIndexRoute
   '/publishers': typeof PublishersIndexRoute
   '/skills': typeof SkillsIndexRoute
+  '/templates': typeof TemplatesIndexRoute
   '/users': typeof UsersIndexRoute
   '/$owner/$slug/security-audit': typeof OwnerSlugSecurityAuditRoute
   '/$owner/$slug/settings': typeof OwnerSlugSettingsRoute
@@ -469,6 +484,7 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/templates': typeof TemplatesRouteRouteWithChildren
   '/$slug': typeof SlugRoute
   '/account-banned': typeof AccountBannedRoute
   '/add': typeof AddRoute
@@ -502,6 +518,7 @@ export interface FileRoutesById {
   '/plugins/': typeof PluginsIndexRoute
   '/publishers/': typeof PublishersIndexRoute
   '/skills/': typeof SkillsIndexRoute
+  '/templates/': typeof TemplatesIndexRoute
   '/users/': typeof UsersIndexRoute
   '/$owner/$slug/security-audit': typeof OwnerSlugSecurityAuditRoute
   '/$owner/$slug/settings': typeof OwnerSlugSettingsRoute
@@ -528,6 +545,7 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/templates'
     | '/$slug'
     | '/account-banned'
     | '/add'
@@ -561,6 +579,7 @@ export interface FileRouteTypes {
     | '/plugins/'
     | '/publishers/'
     | '/skills/'
+    | '/templates/'
     | '/users/'
     | '/$owner/$slug/security-audit'
     | '/$owner/$slug/settings'
@@ -618,6 +637,7 @@ export interface FileRouteTypes {
     | '/plugins'
     | '/publishers'
     | '/skills'
+    | '/templates'
     | '/users'
     | '/$owner/$slug/security-audit'
     | '/$owner/$slug/settings'
@@ -642,6 +662,7 @@ export interface FileRouteTypes {
   id:
     | '__root__'
     | '/'
+    | '/templates'
     | '/$slug'
     | '/account-banned'
     | '/add'
@@ -675,6 +696,7 @@ export interface FileRouteTypes {
     | '/plugins/'
     | '/publishers/'
     | '/skills/'
+    | '/templates/'
     | '/users/'
     | '/$owner/$slug/security-audit'
     | '/$owner/$slug/settings'
@@ -700,6 +722,7 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  TemplatesRouteRoute: typeof TemplatesRouteRouteWithChildren
   SlugRoute: typeof SlugRoute
   AccountBannedRoute: typeof AccountBannedRoute
   AddRoute: typeof AddRoute
@@ -843,6 +866,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof StarsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/templates': {
+      id: '/templates'
+      path: '/templates'
+      fullPath: '/templates'
+      preLoaderRoute: typeof TemplatesRouteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/upload': {
       id: '/upload'
       path: '/upload'
@@ -968,6 +998,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/skills/publish'
       preLoaderRoute: typeof SkillsPublishRouteImport
       parentRoute: typeof rootRouteImport
+    }
+    '/templates/': {
+      id: '/templates/'
+      path: '/'
+      fullPath: '/templates/'
+      preLoaderRoute: typeof TemplatesIndexRouteImport
+      parentRoute: typeof TemplatesRouteRoute
     }
     '/u/$handle': {
       id: '/u/$handle'
@@ -1133,6 +1170,18 @@ declare module '@tanstack/react-router' {
   }
 }
 
+interface TemplatesRouteRouteChildren {
+  TemplatesIndexRoute: typeof TemplatesIndexRoute
+}
+
+const TemplatesRouteRouteChildren: TemplatesRouteRouteChildren = {
+  TemplatesIndexRoute: TemplatesIndexRoute,
+}
+
+const TemplatesRouteRouteWithChildren = TemplatesRouteRoute._addFileChildren(
+  TemplatesRouteRouteChildren,
+)
+
 interface OwnerSlugRouteChildren {
   OwnerSlugSecurityAuditRoute: typeof OwnerSlugSecurityAuditRoute
   OwnerSlugSettingsRoute: typeof OwnerSlugSettingsRoute
@@ -1210,6 +1259,7 @@ const PluginsScopeNameRouteWithChildren =
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  TemplatesRouteRoute: TemplatesRouteRouteWithChildren,
   SlugRoute: SlugRoute,
   AccountBannedRoute: AccountBannedRoute,
   AddRoute: AddRoute,

@@ -1,10 +1,10 @@
 import { useAction } from "convex/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../convex/_generated/api";
 import { convexHttp } from "../convex/client";
 import { consumeManualCatalogSearch, type ManualCatalogSearch } from "./manualCatalogSearch";
 import { fetchPluginCatalog, type PackageListItem } from "./packageApi";
-import type { PublicPublisher, PublicPublisherListItem } from "./publicUser";
+import type { PublicPublisher, PublicPublisherListItem, SkillListItemData } from "./publicUser";
 import { fetchSkillSearch } from "./skillSearchApi";
 import {
   toSkillsShSearchResult,
@@ -19,21 +19,10 @@ const MAX_CREATOR_SEARCH_LIMIT = 50;
 
 type UnifiedNativeSkillResult = {
   type: "skill";
-  skill: {
-    _id: string;
-    slug: string;
-    displayName: string;
-    summary?: string | null;
-    icon?: string;
-    categories?: string[] | null;
-    inferredCategories?: string[] | null;
-    latestVersionId?: string | null;
-    inferredFromVersionId?: string | null;
+  skill: SkillListItemData & {
     ownerUserId: string;
-    ownerPublisherId?: string | null;
-    stats: { downloads: number; stars: number; versions?: number };
-    updatedAt: number;
     createdAt: number;
+    stats: SkillListItemData["stats"] & { versions?: number };
   };
   ownerHandle: string | null;
   owner?: PublicPublisher | null;
@@ -66,17 +55,20 @@ export type UnifiedCreatorResult = {
 
 type UnifiedResult = UnifiedSkillResult | UnifiedPluginResult | UnifiedCreatorResult;
 
-export type UnifiedSearchInitialData = {
+type PublishedSearchResults = {
   query: string;
-  activeType: UnifiedSearchType;
+  skillResults: UnifiedSkillResult[];
+  pluginResults: UnifiedPluginResult[];
+  creatorResults: UnifiedCreatorResult[];
+};
+
+export type UnifiedSearchInitialData = PublishedSearchResults & {
+  activeType: "all";
   limits: {
     skills: number;
     plugins: number;
     creators: number;
   };
-  skillResults: UnifiedSkillResult[];
-  pluginResults: UnifiedPluginResult[];
-  creatorResults: UnifiedCreatorResult[];
   skillHasMore: boolean;
   pluginHasMore: boolean;
   creatorHasMore: boolean;
@@ -96,25 +88,6 @@ type UnifiedSearchOptions = {
     creators?: number;
   };
 };
-
-function mergeUnifiedResults(
-  activeType: UnifiedSearchType,
-  skillResults: UnifiedSkillResult[],
-  pluginResults: UnifiedPluginResult[],
-  creatorResults: UnifiedCreatorResult[],
-) {
-  const merged: UnifiedResult[] = [];
-  if (activeType === "all") {
-    merged.push(...pluginResults, ...skillResults, ...creatorResults);
-  } else if (activeType === "skills") {
-    merged.push(...skillResults);
-  } else if (activeType === "plugins") {
-    merged.push(...pluginResults);
-  } else {
-    merged.push(...creatorResults);
-  }
-  return merged;
-}
 
 type CanonicalNativeResult = CanonicalSkillSearchResult & {
   source: "clawhub";
@@ -139,11 +112,7 @@ export function toUnifiedSkillResult(entry: CanonicalSkillSearchResult): Unified
   };
 }
 
-export function useUnifiedSearch(
-  query: string,
-  activeType: UnifiedSearchType,
-  options: UnifiedSearchOptions = {},
-) {
+export function useUnifiedSearch(query: string, options: UnifiedSearchOptions = {}) {
   const searchSkills = useAction(api.search.searchSkills);
   const requestRef = useRef(0);
   const debounceMs = options.debounceMs ?? 300;
@@ -166,39 +135,26 @@ export function useUnifiedSearch(
   const matchedInitialData =
     initialData &&
     initialData.query === trimmedQuery &&
-    initialData.activeType === activeType &&
+    initialData.activeType === "all" &&
     initialData.limits.skills === skillLimit &&
     initialData.limits.plugins === pluginLimit &&
     initialData.limits.creators === creatorLimit
       ? initialData
       : null;
-  const [resultsQuery, setResultsQuery] = useState(trimmedQuery);
-  const hasCurrentResults = resultsQuery === trimmedQuery;
-  const [results, setResults] = useState<UnifiedResult[]>(() =>
-    matchedInitialData
-      ? mergeUnifiedResults(
-          activeType,
-          matchedInitialData.skillResults,
-          matchedInitialData.pluginResults,
-          matchedInitialData.creatorResults,
-        )
-      : [],
-  );
-  const [skillResults, setSkillResults] = useState<UnifiedSkillResult[]>(
-    () => matchedInitialData?.skillResults ?? [],
-  );
-  const [pluginResults, setPluginResults] = useState<UnifiedPluginResult[]>(
-    () => matchedInitialData?.pluginResults ?? [],
-  );
-  const [creatorResults, setCreatorResults] = useState<UnifiedCreatorResult[]>(
-    () => matchedInitialData?.creatorResults ?? [],
-  );
-  const [skillCount, setSkillCount] = useState(() => matchedInitialData?.skillResults.length ?? 0);
-  const [pluginCount, setPluginCount] = useState(
-    () => matchedInitialData?.pluginResults.length ?? 0,
-  );
-  const [creatorCount, setCreatorCount] = useState(
-    () => matchedInitialData?.creatorResults.length ?? 0,
+  const [publishedResults, setPublishedResults] = useState<PublishedSearchResults>(() => ({
+    query: trimmedQuery,
+    skillResults: matchedInitialData?.skillResults ?? [],
+    pluginResults: matchedInitialData?.pluginResults ?? [],
+    creatorResults: matchedInitialData?.creatorResults ?? [],
+  }));
+  const hasCurrentResults = publishedResults.query === trimmedQuery;
+  const results = useMemo<UnifiedResult[]>(
+    () => [
+      ...publishedResults.pluginResults,
+      ...publishedResults.skillResults,
+      ...publishedResults.creatorResults,
+    ],
+    [publishedResults],
   );
   const [skillHasMore, setSkillHasMore] = useState(() => matchedInitialData?.skillHasMore ?? false);
   const [pluginHasMore, setPluginHasMore] = useState(
@@ -215,37 +171,27 @@ export function useUnifiedSearch(
 
   useEffect(() => {
     if (!matchedInitialData) return;
-    setResultsQuery(matchedInitialData.query);
-    setSkillResults(matchedInitialData.skillResults);
-    setPluginResults(matchedInitialData.pluginResults);
-    setCreatorResults(matchedInitialData.creatorResults);
-    setSkillCount(matchedInitialData.skillResults.length);
-    setPluginCount(matchedInitialData.pluginResults.length);
-    setCreatorCount(matchedInitialData.creatorResults.length);
+    setPublishedResults({
+      query: matchedInitialData.query,
+      skillResults: matchedInitialData.skillResults,
+      pluginResults: matchedInitialData.pluginResults,
+      creatorResults: matchedInitialData.creatorResults,
+    });
     setSkillHasMore(matchedInitialData.skillHasMore);
     setPluginHasMore(matchedInitialData.pluginHasMore);
     setCreatorHasMore(matchedInitialData.creatorHasMore);
-    setResults(
-      mergeUnifiedResults(
-        activeType,
-        matchedInitialData.skillResults,
-        matchedInitialData.pluginResults,
-        matchedInitialData.creatorResults,
-      ),
-    );
     setIsSearching(false);
-  }, [activeType, matchedInitialData]);
+  }, [matchedInitialData]);
 
   useEffect(() => {
     if (!enabled || !trimmedQuery) {
       requestRef.current += 1;
-      setResults([]);
-      setSkillResults([]);
-      setPluginResults([]);
-      setCreatorResults([]);
-      setSkillCount(0);
-      setPluginCount(0);
-      setCreatorCount(0);
+      setPublishedResults((current) => ({
+        ...current,
+        skillResults: [],
+        pluginResults: [],
+        creatorResults: [],
+      }));
       setSkillHasMore(false);
       setPluginHasMore(false);
       setCreatorHasMore(false);
@@ -255,16 +201,7 @@ export function useUnifiedSearch(
       return () => {};
     }
 
-    const shouldFetchSkills =
-      (activeType === "all" || activeType === "skills") && !matchedInitialData;
-    const shouldFetchPlugins = activeType === "all" || activeType === "plugins";
-    const shouldFetchCreators = activeType === "all" || activeType === "creators";
-
-    if (!shouldFetchSkills && !shouldFetchPlugins && !shouldFetchCreators) {
-      requestRef.current += 1;
-      setIsSearching(false);
-      return () => {};
-    }
+    const shouldFetchSkills = !matchedInitialData;
 
     requestRef.current += 1;
     const requestId = requestRef.current;
@@ -300,7 +237,7 @@ export function useUnifiedSearch(
               : searchSkills({ query: trimmedQuery, limit: skillLimit + 1 });
           }
 
-          if (shouldFetchPlugins && pluginLimit > 0) {
+          if (pluginLimit > 0) {
             isManualPluginSearch = consumeManualCatalogSearch(
               manualCatalogSearch,
               "plugin",
@@ -314,12 +251,10 @@ export function useUnifiedSearch(
             });
           }
 
-          if (shouldFetchCreators) {
-            promises[2] = convexHttp.query(api.publishers.listPublicPage, {
-              query: trimmedQuery,
-              paginationOpts: { cursor: null, numItems: creatorRequestLimit },
-            });
-          }
+          promises[2] = convexHttp.query(api.publishers.listPublicPage, {
+            query: trimmedQuery,
+            paginationOpts: { cursor: null, numItems: creatorRequestLimit },
+          });
 
           // Publish independent result types as they settle. Keep loading true
           // until all finish, and never mix responses from different queries.
@@ -331,8 +266,7 @@ export function useUnifiedSearch(
           let pluginMatches: UnifiedPluginResult[] = [];
           const publishSettledResults = () => {
             if (requestId !== requestRef.current) return;
-            setResultsQuery(trimmedQuery);
-            setPluginSearchError(shouldFetchPlugins && settled[1].status === "rejected");
+            setPluginSearchError(settled[1].status === "rejected");
             setSkillSearchError(shouldFetchSkills && settled[0].status === "rejected");
 
             const skillsRaw = settled[0].status === "fulfilled" ? settled[0].value : null;
@@ -362,9 +296,6 @@ export function useUnifiedSearch(
             }));
             const nextCreatorResults = creatorMatches.slice(0, creatorLimit);
 
-            setSkillCount(nextSkillResults.length);
-            setPluginCount(nextPluginResults.length);
-            setCreatorCount(nextCreatorResults.length);
             setSkillHasMore(
               matchedInitialData
                 ? matchedInitialData.skillHasMore
@@ -376,18 +307,12 @@ export function useUnifiedSearch(
                 (creatorMatches.length > creatorLimit ||
                   (creatorsRaw as { isDone?: boolean } | null)?.isDone === false),
             );
-            setSkillResults(nextSkillResults);
-            setPluginResults(nextPluginResults);
-            setCreatorResults(nextCreatorResults);
-
-            setResults(
-              mergeUnifiedResults(
-                activeType,
-                nextSkillResults,
-                nextPluginResults,
-                nextCreatorResults,
-              ),
-            );
+            setPublishedResults({
+              query: trimmedQuery,
+              skillResults: nextSkillResults,
+              pluginResults: nextPluginResults,
+              creatorResults: nextCreatorResults,
+            });
           };
           const publications = await Promise.allSettled(
             promises.map(async (promise, index) => {
@@ -431,14 +356,12 @@ export function useUnifiedSearch(
         } catch (error) {
           console.error("Unified search failed:", error);
           if (requestId === requestRef.current) {
-            setResultsQuery(trimmedQuery);
-            setResults([]);
-            setSkillResults([]);
-            setPluginResults([]);
-            setCreatorResults([]);
-            setSkillCount(0);
-            setPluginCount(0);
-            setCreatorCount(0);
+            setPublishedResults({
+              query: trimmedQuery,
+              skillResults: [],
+              pluginResults: [],
+              creatorResults: [],
+            });
             setSkillHasMore(false);
             setPluginHasMore(false);
             setCreatorHasMore(false);
@@ -458,7 +381,6 @@ export function useUnifiedSearch(
     };
   }, [
     trimmedQuery,
-    activeType,
     searchSkills,
     debounceMs,
     enabled,
@@ -476,12 +398,12 @@ export function useUnifiedSearch(
   // immediately rather than presenting them as matches for the new input.
   return {
     results: hasCurrentResults ? results : [],
-    skillResults: hasCurrentResults ? skillResults : [],
-    pluginResults: hasCurrentResults ? pluginResults : [],
-    creatorResults: hasCurrentResults ? creatorResults : [],
-    skillCount: hasCurrentResults ? skillCount : 0,
-    pluginCount: hasCurrentResults ? pluginCount : 0,
-    creatorCount: hasCurrentResults ? creatorCount : 0,
+    skillResults: hasCurrentResults ? publishedResults.skillResults : [],
+    pluginResults: hasCurrentResults ? publishedResults.pluginResults : [],
+    creatorResults: hasCurrentResults ? publishedResults.creatorResults : [],
+    skillCount: hasCurrentResults ? publishedResults.skillResults.length : 0,
+    pluginCount: hasCurrentResults ? publishedResults.pluginResults.length : 0,
+    creatorCount: hasCurrentResults ? publishedResults.creatorResults.length : 0,
     skillHasMore: hasCurrentResults && skillHasMore,
     pluginHasMore: hasCurrentResults && pluginHasMore,
     creatorHasMore: hasCurrentResults && creatorHasMore,

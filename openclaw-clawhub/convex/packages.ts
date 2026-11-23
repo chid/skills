@@ -1,5 +1,5 @@
+import { getAuthUserId } from "@convex-dev/auth/server";
 import type {
-  PackageArtifactSummary,
   ApiV1PackageVersionPublicationResponse,
   PackageChannel,
   PackageFamily as PublicPackageFamily,
@@ -12,10 +12,11 @@ import type {
 import {
   INTERNAL_UNCATEGORIZED_CATEGORY,
   isPluginCategorySlug,
-  isTemplateCategorySlug,
+  isTemplateCategoryFilterSlug,
   normalizeCatalogTopic,
   normalizeCatalogTopics,
   normalizePluginCategories,
+  resolveDeclaredTemplateCategory,
   resolvePluginCategories,
 } from "clawhub-schema/catalogMetadata";
 import { MANAGED_MCP_DEFINITION_PATH } from "clawhub-schema/managedMcpUrls";
@@ -31,6 +32,7 @@ import { getPage, type IndexKey } from "convex-helpers/server/pagination";
 import { paginationOptsValidator, type PaginationOptions } from "convex/server";
 import { ConvexError, v } from "convex/values";
 import semver from "semver";
+import { buildTemplateDetailHref } from "../src/lib/templateRoutes";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { ActionCtx, MutationCtx, QueryCtx } from "./_generated/server";
@@ -60,6 +62,7 @@ import {
   readArtifactReportStatus,
   appendPackageModerationEventLog,
 } from "./lib/artifactModeration";
+import { setPackageFeaturedForActor } from "./lib/badgeWrites";
 import { compareCatalogSearchEntries } from "./lib/catalogPage";
 import {
   type CatalogTextMatch as PackageSearchMatch,
@@ -77,7 +80,6 @@ import {
   buildPackageInspectorValidationUrl,
 } from "./lib/emails";
 import { endorAnalysisSchema, endorAnalysisValidator } from "./lib/endorAnalysis";
-import { assertFeaturedCapacity } from "./lib/featuredPolicy";
 import { storedFilesValidator } from "./lib/fileValidators";
 import { runActionRef, runMutationRef, runQueryRef } from "./lib/functionRefs";
 import { requireGitHubAccountAge } from "./lib/githubAccount";
@@ -95,9 +97,9 @@ import {
   canReadInitialPluginFamilyPage,
 } from "./lib/initialPluginFamilyRead";
 import { toDayKey } from "./lib/leaderboards";
-import { isOfficialPublisher, toPublicPublisherWithOfficial } from "./lib/officialPublishers";
+import { isOfficialPublisher } from "./lib/officialPublishers";
 import { verifyOpenClawPublishAuthorization } from "./lib/openClawPublishAuthorization";
-import { getPackageReleaseArtifactSha256 } from "./lib/packageArtifacts";
+import { getPackageReleaseArtifactSha256, packageArtifactSummary } from "./lib/packageArtifacts";
 import {
   packageMatchesListFilters,
   toPublicPackageListItemFromPackage,
@@ -118,8 +120,9 @@ import {
   getPackageByNormalizedName,
 } from "./lib/packageCatalogRead";
 import { verifyPublishFileStorageMetadata } from "./lib/packageFileVerification";
-import { resolvePackageIcon } from "./lib/packageIcons";
+import { resolvePackageIcon, resolveTemplatePackageIcon } from "./lib/packageIcons";
 import {
+  filterPackageInspectorFindingsForFamily,
   packageInspectorIssueInputValidator,
   type PackageInspectorFinding,
   type PackageInspectorAuthorRemediation,
@@ -138,6 +141,7 @@ import {
   assertPackageRecoveryEligibility,
   manualPackageRecovery,
 } from "./lib/packagePublishRecovery";
+import { tryNormalizePackageName } from "./lib/packageReadName";
 import { hasMissingPackageRecommendedScore } from "./lib/packageRecommendationRead";
 import {
   assertPackageVersion,
@@ -148,8 +152,6 @@ import {
   maybeParseJson,
   normalizePackageName,
   normalizePublishFiles,
-  readStorageText,
-  readOptionalTextFile,
   summarizePackageForSearch,
   toConvexSafeJsonValue,
 } from "./lib/packageRegistry";
@@ -178,14 +180,28 @@ import {
   type SdkUsageReport,
 } from "./lib/packageSdkUsageContract";
 import { readStagedSdkUsageReport } from "./lib/packageSdkUsageStorage";
-import { extractPackageDigestFields } from "./lib/packageSearchDigest";
+import { extractPackageDigestFields } from "./lib/packageSearchDigestProjection";
 import {
   getPackageTrustReasons,
   isPackageBlockedFromPublic,
   normalizePackageScanStatus,
   resolvePackageReleaseScanStatus,
+  getPackageDownloadSecurityBlock,
 } from "./lib/packageSecurity";
 import { insertPackageInstallStatEvent } from "./lib/packageStatEvents";
+import {
+  resolvePublicPackageScanStatus,
+  toPublicPackage,
+  toPublicPackageRelease,
+  toPublicPluginRelease,
+  getReadablePackageByName,
+  selectPublishedPackageRelease,
+  readPublishedPackageTags,
+  readPackageForViewer,
+  readPackageSnapshotForViewer,
+  readPackageReleaseSnapshotForViewer,
+  readPackageVersionForViewer,
+} from "./lib/packageViewerRead";
 import {
   collectPluginApiRetirements,
   pluginApiRetirement,
@@ -252,7 +268,20 @@ import {
 import { hashSkillFiles } from "./lib/skills/fileHash";
 import { buildPackageInventoryDigest } from "./lib/skills/skillMarkdown";
 import { buildDeterministicPackageZip } from "./lib/skillZip";
+import { matchesStorageSha256 } from "./lib/storageDigests";
+import { readOptionalTextFile, readStorageText } from "./lib/storageText";
 import { classifyTemplateCategories } from "./lib/templateCategoryClassification";
+import { selectTemplateDetailRelease } from "./lib/templateDetailView";
+import {
+  MAX_TEMPLATE_DISPLAY_ARCHIVE_BYTES,
+  templateDisplayBindingValidator,
+  templateDisplayDataValidator,
+} from "./lib/templateDisplayData";
+import {
+  sameTemplateDisplayBinding,
+  templateDisplayBinding,
+  writeTemplateDisplaySnapshot,
+} from "./lib/templateDisplaySnapshot";
 import {
   toStoredPackageFamily,
   toPublicPackageFamily,
@@ -668,6 +697,13 @@ type PackageModerationStatus = {
   } | null;
 };
 
+function isLinkedPersonalPublisher(
+  ownerUserId: Id<"users">,
+  publisher: Doc<"publishers"> | null | undefined,
+) {
+  return publisher?.kind === "user" && publisher.linkedUserId === ownerUserId;
+}
+
 function getPackageOwnerKey(
   pkg: Pick<PackageDoc, "ownerUserId" | "ownerPublisherId">,
   options?: {
@@ -678,8 +714,7 @@ function getPackageOwnerKey(
   if (pkg.ownerPublisherId) return `publisher:${pkg.ownerPublisherId}`;
   if (
     options?.nextOwnerPublisherId &&
-    options.ownerPublisher?.kind === "user" &&
-    options.ownerPublisher.linkedUserId === pkg.ownerUserId
+    isLinkedPersonalPublisher(pkg.ownerUserId, options.ownerPublisher)
   ) {
     return `publisher:${options.nextOwnerPublisherId}`;
   }
@@ -795,7 +830,6 @@ function toPackageModerationQueueItem(
   };
 }
 
-type PackageBadgeKind = Doc<"packageBadges">["kind"];
 type OfficialFirstPackageCategoryCursorState = {
   phase: "official" | "community";
   cursor: string | null;
@@ -821,33 +855,6 @@ async function runAfterRef(
 ) {
   return await ctx.scheduler.runAfter(delayMs, ref as never, args as never);
 }
-
-type PublicPackageDoc = {
-  _id: Id<"packages">;
-  name: string;
-  displayName: string;
-  family: PublicPackageFamily;
-  templateProfilePolicyVersion?: 1;
-  channel: PackageChannel;
-  isOfficial: boolean;
-  runtimeId?: string;
-  summary?: string;
-  icon: string | null;
-  tags: Record<string, Id<"packageReleases">>;
-  latestReleaseId?: Id<"packageReleases">;
-  latestVersion?: string | null;
-  categories?: string[];
-  topics?: string[];
-  compatibility?: Doc<"packages">["compatibility"];
-  verification?: Doc<"packages">["verification"];
-  artifact?: PackageArtifactSummary;
-  templateManifestSummary?: Doc<"packageReleases">["clawManifestSummary"];
-  templateInventory?: Doc<"packageReleases">["templateInventory"];
-  scanStatus?: Doc<"packages">["scanStatus"];
-  stats: Doc<"packages">["stats"];
-  createdAt: number;
-  updatedAt: number;
-};
 
 type DashboardPackageListItem = {
   _id: Id<"packages">;
@@ -900,174 +907,6 @@ async function viewerCanManagePackageOwner(
   });
 }
 
-function resolvePublicPackageScanStatus(
-  pkg: Pick<Doc<"packages">, "scanStatus">,
-  latestRelease?: Doc<"packageReleases"> | null,
-) {
-  if (latestRelease && !latestRelease.softDeletedAt) {
-    const releaseScanStatus = resolvePackageReleaseScanStatus(latestRelease);
-    return releaseScanStatus === "not-run" ? pkg.scanStatus : releaseScanStatus;
-  }
-  return pkg.scanStatus;
-}
-
-function normalizePublicPackageSourcePath(sourcePath: unknown) {
-  if (typeof sourcePath !== "string") return undefined;
-  const trimmed = sourcePath.trim();
-  if (!trimmed || trimmed === ".") return undefined;
-  return trimmed.replace(/^\/+/, "").replace(/\/+$/, "") || undefined;
-}
-
-function getReleaseSourcePath(release?: Pick<Doc<"packageReleases">, "source"> | null) {
-  const source = release?.source;
-  if (!source || typeof source !== "object" || Array.isArray(source)) return undefined;
-  return normalizePublicPackageSourcePath((source as { path?: unknown }).path);
-}
-
-function resolvePublicPackageVerification(
-  pkg: Pick<Doc<"packages">, "verification" | "latestVersionSummary" | "scanStatus">,
-  latestRelease?: Doc<"packageReleases"> | null,
-) {
-  const scanStatus = resolvePublicPackageScanStatus(pkg, latestRelease);
-  const source = pkg.verification ?? pkg.latestVersionSummary?.verification;
-  if (!source) return source;
-  const sourcePath = source.sourcePath ?? getReleaseSourcePath(latestRelease);
-  const verification = sourcePath ? { ...source, sourcePath } : source;
-  return scanStatus ? { ...verification, scanStatus } : verification;
-}
-
-function toPublicPackage(
-  pkg: Doc<"packages"> | null | undefined,
-  latestRelease?: Doc<"packageReleases"> | null,
-): PublicPackageDoc | null {
-  if (!pkg || pkg.softDeletedAt !== undefined) return null;
-  if (latestRelease && latestRelease.packageId !== pkg._id) return null;
-  if (hasNoPublishedPackageVersions(pkg)) return null;
-  if (
-    latestRelease !== undefined &&
-    latestRelease &&
-    (latestRelease.publicationStatus === "pending" || latestRelease.publicationStatus === "blocked")
-  ) {
-    return null;
-  }
-  const latestVersion =
-    latestRelease === undefined
-      ? (pkg.latestVersionSummary?.version ?? null)
-      : isPublishedPackageRelease(latestRelease)
-        ? latestRelease.version
-        : null;
-  const scanStatus = resolvePublicPackageScanStatus(pkg, latestRelease);
-  return {
-    _id: pkg._id,
-    name: pkg.name,
-    displayName: pkg.displayName,
-    family: toPublicPackageFamily(pkg.family),
-    templateProfilePolicyVersion: pkg.clawProfilePolicyVersion,
-    channel: pkg.channel,
-    isOfficial: pkg.isOfficial,
-    runtimeId: pkg.runtimeId,
-    summary: pkg.summary,
-    icon: pkg.icon ?? null,
-    tags: pkg.tags,
-    latestReleaseId: pkg.latestReleaseId,
-    latestVersion,
-    categories: pkg.categories,
-    topics: pkg.topics,
-    compatibility: pkg.compatibility,
-    verification: resolvePublicPackageVerification(pkg, latestRelease),
-    artifact:
-      latestRelease === undefined
-        ? pkg.latestVersionSummary?.artifact
-        : isPublishedPackageRelease(latestRelease)
-          ? packageArtifactSummary(latestRelease)
-          : undefined,
-    templateInventory:
-      pkg.family === "claw" && isPublishedPackageRelease(latestRelease)
-        ? latestRelease.templateInventory
-        : undefined,
-    templateManifestSummary:
-      pkg.family === "claw" && isPublishedPackageRelease(latestRelease)
-        ? latestRelease.clawManifestSummary
-        : undefined,
-    scanStatus,
-    stats: pkg.stats,
-    createdAt: pkg.createdAt,
-    updatedAt: pkg.updatedAt,
-  };
-}
-
-function toPublicPackageRelease(release: Doc<"packageReleases">, family: PackageFamily) {
-  // Plugin snapshots may distinguish historical bundles from current native
-  // releases. They can never loosen the Template/skill projection boundary.
-  family = resolvePackageReleaseFamily(family, release);
-  if (family === "claw") {
-    const sourcePath = release.verification?.sourcePath ?? getReleaseSourcePath(release);
-    return {
-      _id: release._id,
-      packageId: release.packageId,
-      version: release.version,
-      changelog: release.changelog,
-      summary: release.summary,
-      icon: release.icon,
-      distTags: release.distTags,
-      files: release.files.map((file) => ({
-        path: file.path,
-        size: file.size,
-        sha256: file.sha256,
-        contentType: file.contentType,
-      })),
-      integritySha256: release.integritySha256,
-      artifactKind: release.artifactKind,
-      clawpackSha256: release.clawpackSha256,
-      clawpackSize: release.clawpackSize,
-      clawpackFormat: release.clawpackFormat,
-      npmIntegrity: release.npmIntegrity,
-      npmShasum: release.npmShasum,
-      npmTarballName: release.npmTarballName,
-      npmUnpackedSize: release.npmUnpackedSize,
-      npmFileCount: release.npmFileCount,
-      templateManifestSummary: release.clawManifestSummary,
-      templateInventory: release.templateInventory,
-      compatibility: release.compatibility,
-      runtimeId: release.runtimeId,
-      sourceRepo: release.sourceRepo,
-      verification:
-        release.verification && sourcePath
-          ? { ...release.verification, sourcePath }
-          : release.verification,
-      sha256hash: release.sha256hash,
-      aigAnalysis: release.aigAnalysis,
-      skillSpectorAnalysis: release.skillSpectorAnalysis,
-      endorAnalysis: release.endorAnalysis,
-      llmAnalysis: release.llmAnalysis,
-      createdAt: release.createdAt,
-    };
-  }
-  return toPublicPluginRelease(release);
-}
-
-function toPublicPluginRelease(release: Doc<"packageReleases">) {
-  const {
-    capabilities: _capabilities,
-    clawManifestSummary: _clawManifestSummary,
-    templateInventory: _templateInventory,
-    extractedTemplateManifest: _extractedTemplateManifest,
-    ...publicRelease
-  } = release as Doc<"packageReleases"> & {
-    capabilities?: unknown;
-    extractedTemplateManifest?: unknown;
-  };
-  const sourcePath = release.verification?.sourcePath ?? getReleaseSourcePath(release);
-  if (!release.verification || !sourcePath) return publicRelease;
-  return {
-    ...publicRelease,
-    verification: {
-      ...release.verification,
-      sourcePath,
-    },
-  };
-}
-
 function toManagerPackageRelease(release: Doc<"packageReleases">, family: PackageFamily) {
   return {
     ...toPublicPackageRelease(release, family),
@@ -1109,85 +948,31 @@ async function paginatePublishedPackageReleases(
     });
 }
 
-function packageArtifactSummary(
-  release: Pick<
-    Doc<"packageReleases">,
-    | "artifactKind"
-    | "clawpackSha256"
-    | "sha256hash"
-    | "clawpackSize"
-    | "clawpackFormat"
-    | "npmIntegrity"
-    | "npmShasum"
-    | "npmTarballName"
-    | "npmUnpackedSize"
-    | "npmFileCount"
-  >,
-): PackageArtifactSummary {
-  if (release.artifactKind === "npm-pack") {
-    return {
-      kind: "npm-pack",
-      sha256: getPackageReleaseArtifactSha256(release) ?? undefined,
-      size: release.clawpackSize,
-      format: release.clawpackFormat ?? "tgz",
-      npmIntegrity: release.npmIntegrity,
-      npmShasum: release.npmShasum,
-      npmTarballName: release.npmTarballName,
-      npmUnpackedSize: release.npmUnpackedSize,
-      npmFileCount: release.npmFileCount,
-    };
+async function getDashboardRelease(ctx: DbReaderCtx, pkg: Doc<"packages">) {
+  let releaseId = pkg.latestReleaseId ?? pkg.tags.latest;
+  if (!releaseId) {
+    // A prerelease-only package can have aliases, but no default release. Don't
+    // guess between distinct tag targets or fan out across them for every row.
+    const targets = new Set(Object.values(pkg.tags));
+    if (targets.size !== 1) return null;
+    [releaseId] = targets;
   }
-  return {
-    kind: "legacy-zip",
-    sha256: getPackageReleaseArtifactSha256(release) ?? undefined,
-    format: "zip",
-  };
+  return selectPublishedPackageRelease(ctx, pkg, { releaseId });
 }
 
-async function upsertPackageBadge(
-  ctx: MutationCtx,
-  pkg: Doc<"packages">,
-  kind: PackageBadgeKind,
-  userId: Id<"users">,
-  at: number,
-) {
-  const packageId = pkg._id;
-  const existing = await ctx.db
-    .query("packageBadges")
-    .withIndex("by_package_kind", (q) => q.eq("packageId", packageId).eq("kind", kind))
-    .unique();
-  if (existing) {
-    return false;
+function dashboardScanStatus(pkg: Doc<"packages">, release: Doc<"packageReleases"> | null) {
+  if (!release) return pkg.scanStatus;
+  const status = resolvePackageReleaseScanStatus(release);
+  if (status === "malicious" || pkg.scanStatus === "malicious") return "malicious";
+  if (status === "suspicious" || pkg.scanStatus === "suspicious") return "suspicious";
+  // The package scan summary is maintained for latest, not for other dist-tags.
+  if (
+    release._id === pkg.latestReleaseId &&
+    (status === "not-run" || pkg.scanStatus === "pending")
+  ) {
+    return pkg.scanStatus ?? status;
   }
-  if (pkg.family === "code-plugin" || pkg.family === "bundle-plugin") {
-    if (getPluginDiscoveryExclusion(pkg.categories)) {
-      throw new ConvexError(
-        "Channels, model providers, and agent runtimes are excluded from Featured discovery.",
-      );
-    }
-    await assertFeaturedCapacity(ctx, "plugin");
-  }
-  await ctx.db.insert("packageBadges", {
-    packageId,
-    kind,
-    byUserId: userId,
-    at,
-  });
-  return true;
-}
-
-async function removePackageBadge(
-  ctx: MutationCtx,
-  packageId: Id<"packages">,
-  kind: PackageBadgeKind,
-) {
-  const existing = await ctx.db
-    .query("packageBadges")
-    .withIndex("by_package_kind", (q) => q.eq("packageId", packageId).eq("kind", kind))
-    .unique();
-  if (!existing) return false;
-  await ctx.db.delete(existing._id);
-  return true;
+  return status === "not-run" && pkg.scanStatus === "pending" ? "pending" : status;
 }
 
 async function toDashboardPackageListItem(
@@ -1196,8 +981,9 @@ async function toDashboardPackageListItem(
   _viewerUserId: Id<"users">,
 ): Promise<DashboardPackageListItem | null> {
   if (pkg.softDeletedAt) return null;
-  const latestRelease = pkg.latestReleaseId ? await ctx.db.get(pkg.latestReleaseId) : null;
-  const inspectorAttention = await getInspectorAttentionForRelease(ctx, pkg.latestReleaseId);
+  const release = await getDashboardRelease(ctx, pkg);
+  const scanStatus = dashboardScanStatus(pkg, release);
+  const inspectorAttention = await getInspectorAttentionForRelease(ctx, release?._id);
   return {
     _id: pkg._id,
     name: pkg.name,
@@ -1210,24 +996,23 @@ async function toDashboardPackageListItem(
     summary: pkg.summary ?? null,
     ownerUserId: pkg.ownerUserId,
     ownerPublisherId: pkg.ownerPublisherId,
-    latestVersion: pkg.latestVersionSummary?.version ?? null,
+    latestVersion: release?.version ?? null,
     inspectorWarningCount: inspectorAttention.count,
     apiRetirements: inspectorAttention.apiRetirements,
     topInspectorFinding: inspectorAttention.topFinding,
     stats: pkg.stats,
     verification: pkg.verification,
-    scanStatus: pkg.scanStatus,
+    scanStatus,
     createdAt: pkg.createdAt,
     updatedAt: pkg.updatedAt,
-    pendingReview: pkg.scanStatus === "pending" ? true : undefined,
-    latestRelease:
-      latestRelease && !latestRelease.softDeletedAt
-        ? {
-            version: latestRelease.version,
-            createdAt: latestRelease.createdAt,
-            llmStatus: latestRelease.llmAnalysis?.status ?? null,
-          }
-        : null,
+    pendingReview: scanStatus === "pending" ? true : undefined,
+    latestRelease: release
+      ? {
+          version: release.version,
+          createdAt: release.createdAt,
+          llmStatus: release.llmAnalysis?.status ?? null,
+        }
+      : null,
   };
 }
 
@@ -1401,7 +1186,7 @@ function packageSearchMatch(
       displayName: digest.displayName,
       runtimeId: digest.runtimeId,
       ownerHandle: digest.ownerHandle,
-      categories: digest.pluginCategoryTags,
+      categories: digest.family === "claw" ? digest.categories : digest.pluginCategoryTags,
       topics: digest.topics,
       summary: digest.summary,
     },
@@ -2006,6 +1791,7 @@ async function fetchHighlightedPackageEntries(
     topic?: string;
     viewerUserId?: Id<"users">;
   },
+  selection: "explicit-featured" | "automatic",
 ) {
   const viewerUserId = args.viewerUserId;
   const membershipCache = new Map<string, Promise<boolean>>();
@@ -2022,7 +1808,12 @@ async function fetchHighlightedPackageEntries(
       .withIndex("by_package", (q) => q.eq("packageId", badge.packageId))
       .unique();
     if (!digest || digest.softDeletedAt) continue;
-    if (getPluginDiscoveryExclusion(digest.categories) || !isEnglishPluginListing(digest)) continue;
+    const isPlugin = digest.family === "code-plugin" || digest.family === "bundle-plugin";
+    if (
+      getPluginDiscoveryExclusion(digest.categories, isPlugin ? selection : "automatic") ||
+      !isEnglishPluginListing(digest)
+    )
+      continue;
     if (!(await canViewerReadPackage(ctx, digest, viewerUserId, membershipCache))) continue;
     if (!digestMatchesSearchFilters(digest, args)) continue;
     if (!(await isTemplateCatalogPublisherAvailable(ctx, digest, templatePublisherCache))) continue;
@@ -2048,7 +1839,7 @@ async function fetchHighlightedPackagePage(
   },
 ) {
   // Badge recency owns public order, including manual additions after a published lineup.
-  const entries = await fetchHighlightedPackageEntries(ctx, args);
+  const entries = await fetchHighlightedPackageEntries(ctx, args, "explicit-featured");
   const items = await Promise.all(
     entries.map(
       async ({ digest, featuredAt }) => await toPublicPackageListItem(ctx, digest, featuredAt),
@@ -2061,90 +1852,6 @@ async function fetchHighlightedPackagePage(
   const official = items.filter((item) => item.isOfficial);
   const community = items.filter((item) => !item.isOfficial);
   return [...official, ...community].slice(0, args.numItems);
-}
-
-// Templates share the skill reference grammar: `@publisher/slug` also names a
-// Template stored under the unscoped `slug` and owned by that publisher. An
-// live exact package name always wins, and plugins keep exact-name reads.
-async function getTemplateByPublisherRef(ctx: DbReaderCtx, normalizedName: string) {
-  const ref = /^@([^/]+)\/([^/]+)$/.exec(normalizedName);
-  if (!ref) return null;
-  const pkg = await getPackageByNormalizedName(ctx, ref[2]);
-  if (!pkg || pkg.family !== toStoredPackageFamily("template")) return null;
-  const owner = await getOwnerPublisher(ctx, {
-    ownerPublisherId: pkg.ownerPublisherId,
-    ownerUserId: pkg.ownerUserId,
-  });
-  return normalizePublisherHandle(owner?.handle) === ref[1] ? pkg : null;
-}
-
-async function getReadablePackageByName(
-  ctx: DbReaderCtx,
-  name: string,
-  viewerUserId?: Id<"users">,
-) {
-  const normalizedName = normalizePackageName(name);
-  const exact = await getPackageByNormalizedName(ctx, normalizedName);
-  const pkg =
-    exact && exact.softDeletedAt === undefined
-      ? exact
-      : await getTemplateByPublisherRef(ctx, normalizedName);
-  if (!pkg || pkg.softDeletedAt !== undefined) return null;
-  if (pkg.channel === "private" || isPackageBlockedFromPublic(pkg.scanStatus)) {
-    const canAccessOwner = await viewerCanAccessPackageOwner(ctx, pkg, viewerUserId);
-    if (pkg.channel === "private" && !canAccessOwner) return null;
-
-    if (isPackageBlockedFromPublic(pkg.scanStatus)) {
-      const latestRelease = pkg.latestReleaseId ? await ctx.db.get(pkg.latestReleaseId) : null;
-      const scanStatus = resolvePublicPackageScanStatus(pkg, latestRelease);
-      if (isPackageBlockedFromPublic(scanStatus) && !canAccessOwner) return null;
-    }
-  }
-  return pkg;
-}
-
-type PackageReleaseSelector = {
-  version?: string;
-  tag?: string;
-  releaseId?: Id<"packageReleases">;
-};
-
-async function selectPublishedPackageRelease(
-  ctx: DbReaderCtx,
-  pkg: Doc<"packages">,
-  selector: PackageReleaseSelector,
-) {
-  const releaseId =
-    selector.releaseId ?? (selector.tag ? pkg.tags[selector.tag] : pkg.latestReleaseId);
-  const release = selector.version
-    ? await ctx.db
-        .query("packageReleases")
-        .withIndex("by_package_version", (q) =>
-          q.eq("packageId", pkg._id).eq("version", selector.version!),
-        )
-        .unique()
-    : releaseId
-      ? await ctx.db.get(releaseId)
-      : null;
-  return isPublishedPackageRelease(release, pkg._id) ? release : null;
-}
-
-async function readPublishedPackageTags(ctx: DbReaderCtx, pkg: Doc<"packages">) {
-  // Convex objects have at most 1024 fields; aliases share one read per release.
-  const releases = await Promise.all(
-    [...new Set(Object.values(pkg.tags))].map((releaseId) =>
-      selectPublishedPackageRelease(ctx, pkg, { releaseId }),
-    ),
-  );
-  const versions = new Map(
-    releases.flatMap((release) => (release ? [[release._id, release.version] as const] : [])),
-  );
-  return Object.fromEntries(
-    Object.entries(pkg.tags).flatMap(([tag, releaseId]) => {
-      const version = versions.get(releaseId);
-      return version ? [[tag, version]] : [];
-    }),
-  );
 }
 
 export const getTagsForViewerInternal = internalQuery({
@@ -2256,6 +1963,188 @@ export const getByName = query({
         ? toPublicPackageRelease(latestRelease, pkg.family)
         : null,
       owner,
+    };
+  },
+});
+
+async function getPendingListingPublisher(
+  ctx: DbReaderCtx,
+  pkg: Doc<"packages">,
+  handle: string,
+  viewer: Doc<"users">,
+) {
+  // Never fall back from an unavailable organization to the human who uploaded the package.
+  const publisher = pkg.ownerPublisherId
+    ? await ctx.db.get(pkg.ownerPublisherId)
+    : await getOwnerPublisher(ctx, pkg);
+  if (
+    !publisher ||
+    publisher.deletedAt !== undefined ||
+    publisher.deactivatedAt !== undefined ||
+    normalizePublisherHandle(publisher.handle) !== handle
+  )
+    return null;
+  if (publisher.kind === "user") {
+    const ownerId = publisher.linkedUserId ?? pkg.ownerUserId;
+    const owner = ownerId === viewer._id ? viewer : await ctx.db.get(ownerId);
+    if (
+      !owner ||
+      owner.deletedAt !== undefined ||
+      owner.deactivatedAt !== undefined ||
+      (!pkg.ownerPublisherId && ownerId !== pkg.ownerUserId)
+    )
+      return null;
+  } else if (!pkg.ownerPublisherId) return null;
+  if (
+    viewer.role !== "admin" &&
+    viewer.role !== "moderator" &&
+    !(await canAccessPublisherOwnerScope(ctx, {
+      publisher,
+      userId: viewer._id,
+      legacyOwnerUserId: pkg.ownerUserId,
+    }))
+  )
+    return null;
+  return publisher;
+}
+
+async function getPendingListingSummary(
+  ctx: DbReaderCtx,
+  pkg: Doc<"packages">,
+  listingPublisherId: Id<"publishers">,
+  viewer: Doc<"users">,
+) {
+  // Check the most recent submission, not the most recent *pending* row: a later
+  // publication, block or withdrawal must not resurrect a historical upload.
+  const release = await ctx.db
+    .query("packageReleases")
+    .withIndex("by_package", (q) => q.eq("packageId", pkg._id))
+    .order("desc")
+    .first();
+  if (
+    !release ||
+    release.publicationStatus !== "pending" ||
+    release.softDeletedAt !== undefined ||
+    release.ownerDeletedAt !== undefined ||
+    isPackageBlockedFromPublic(resolvePackageReleaseScanStatus(release)) ||
+    !release.publishAttemptId
+  )
+    return null;
+  const attempt = await ctx.db.get(release.publishAttemptId);
+  if (
+    !attempt ||
+    attempt.kind !== "package" ||
+    attempt.packageId !== pkg._id ||
+    attempt.packageReleaseId !== release._id ||
+    attempt.version !== release.version ||
+    attempt.slug !== pkg.name ||
+    (!pkg.ownerPublisherId && attempt.ownerUserId !== pkg.ownerUserId) ||
+    !ACTIVE_PUBLISH_ATTEMPT_STATUSES.includes(attempt.status) ||
+    Object.values(attempt.checks).some(
+      (check) => check.status === "blocked" || check.status === "failed",
+    )
+  )
+    return null;
+  if (attempt.ownerPublisherId !== pkg.ownerPublisherId) {
+    // Staging a personal update can bind the publisher before the legacy parent does.
+    // A synthesized display publisher is not proof of a live personal link.
+    if (pkg.ownerPublisherId || attempt.ownerPublisherId !== listingPublisherId) return null;
+    const ownerPublisher = await ctx.db.get(listingPublisherId);
+    if (
+      !isLinkedPersonalPublisher(pkg.ownerUserId, ownerPublisher) ||
+      ownerPublisher?.deletedAt !== undefined ||
+      ownerPublisher?.deactivatedAt !== undefined
+    )
+      return null;
+  }
+  const metadata = pendingPackagePublicationMetadata(release);
+  if (
+    metadata.family !== pkg.family ||
+    (metadata.channel !== "official" && metadata.channel !== "community")
+  )
+    return null;
+  const latestId = getPackageTagReleaseId(pkg, "latest");
+  if (latestId) {
+    const latest = await selectPublishedPackageRelease(ctx, pkg, { releaseId: latestId });
+    if (
+      !latest ||
+      isPackageBlockedFromPublic(resolvePackageReleaseScanStatus(latest)) ||
+      comparePackageReleaseOrder(pkg.family, release, latest) <= 0
+    )
+      return null;
+  }
+  return {
+    name: pkg.name,
+    displayName: stringPendingField(metadata, "displayName") ?? pkg.displayName,
+    summary: release.summary ?? null,
+    version: release.version,
+    // Both Template outcome mailers use the active submitter’s trimmed account email.
+    isAuditEmailRecipient:
+      pkg.family === "claw" && attempt.userId === viewer._id && Boolean(viewer.email?.trim()),
+  };
+}
+
+export const getPendingListingForViewer = query({
+  args: {
+    owner: v.string(),
+    slug: v.string(),
+    routeKind: v.union(v.literal("plugin"), v.literal("template")),
+  },
+  returns: v.union(
+    v.null(),
+    v.object({
+      name: v.string(),
+      displayName: v.string(),
+      summary: v.union(v.null(), v.string()),
+      version: v.string(),
+      isAuditEmailRecipient: v.boolean(),
+      owner: v.object({
+        handle: v.string(),
+        displayName: v.union(v.null(), v.string()),
+        image: v.union(v.null(), v.string()),
+      }),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    // A local impersonation or a caller-supplied owner is not a session identity.
+    const authId = await getAuthUserId(ctx);
+    const viewerId = authId && ctx.db.normalizeId("users", authId);
+    const viewer = viewerId && (await ctx.db.get(viewerId));
+    if (!viewer || viewer.deletedAt !== undefined || viewer.deactivatedAt !== undefined)
+      return null;
+    const handle = normalizePublisherHandle(args.owner);
+    const slug = tryNormalizePackageName(args.slug);
+    if (!handle || !PUBLISHER_HANDLE_PATTERN.test(handle) || !slug || slug.includes("/"))
+      return null;
+
+    // Live exact names take precedence; an unscoped alias is valid only at its real owner.
+    const exact = await getPackageByNormalizedName(ctx, `@${handle}/${slug}`);
+    const pkg =
+      exact && exact.softDeletedAt === undefined
+        ? exact
+        : await getPackageByNormalizedName(ctx, slug);
+    if (
+      !pkg ||
+      pkg.softDeletedAt !== undefined ||
+      pkg.channel === "private" ||
+      isPackageBlockedFromPublic(pkg.scanStatus) ||
+      (args.routeKind === "template"
+        ? pkg.family !== "claw"
+        : pkg.family !== "code-plugin" && pkg.family !== "bundle-plugin")
+    )
+      return null;
+    const publisher = await getPendingListingPublisher(ctx, pkg, handle, viewer);
+    if (!publisher) return null;
+
+    const summary = await getPendingListingSummary(ctx, pkg, publisher._id, viewer);
+    if (!summary) return null;
+    return {
+      ...summary,
+      owner: {
+        handle: publisher.handle,
+        displayName: publisher.displayName ?? null,
+        image: publisher.image ?? null,
+      },
     };
   },
 });
@@ -2446,6 +2335,7 @@ export const getPackageInspectorValidationSummaryPublic = query({
 export const listPackageInspectorWarningsForManager = query({
   args: {
     name: v.string(),
+    version: v.optional(v.string()),
     limit: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
@@ -2459,9 +2349,15 @@ export const listPackageInspectorWarningsForManager = query({
       const canManage = await viewerCanManagePackageOwner(ctx, pkg, viewerUserId);
       if (!canManage) return [];
     }
-    if (!pkg.latestReleaseId) return [];
+    let releaseId = pkg.latestReleaseId;
+    if (args.version !== undefined) {
+      const release = await getDashboardRelease(ctx, pkg);
+      if (!release || release.version !== args.version) return [];
+      releaseId = release._id;
+    }
+    if (!releaseId) return [];
     const limit = Math.max(1, Math.min(args.limit ?? 50, 100));
-    const warnings = await takeAuthorRemediationWarningsByRelease(ctx, pkg.latestReleaseId, limit);
+    const warnings = await takeAuthorRemediationWarningsByRelease(ctx, releaseId, limit);
     return warnings.map(toPublicPackageInspectorFinding);
   },
 });
@@ -2553,48 +2449,131 @@ export const getByNameForStaff = query({
   },
 });
 
+/** Display-only public read. Never inherit manager access from the request. Resolve
+ * the effective latest scan, exact release, moderation and tags in one snapshot. */
+export const getPublicTemplateInventoryInternal = internalQuery({
+  args: { name: v.string(), version: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const snapshot = await readPackageSnapshotForViewer(ctx, { name: args.name });
+    if (
+      !snapshot ||
+      snapshot.pkg.family !== "claw" ||
+      snapshot.pkg.channel === "private" ||
+      !snapshot.owner?.handle ||
+      isPackageBlockedFromPublic(snapshot.publicPackage.scanStatus)
+    )
+      return null;
+    const { pkg, latestRelease, publicPackage, owner } = snapshot;
+    const release =
+      args.version === undefined || args.version === latestRelease?.version
+        ? latestRelease
+        : await selectPublishedPackageRelease(ctx, pkg, { version: args.version });
+    if (
+      !isPublishedPackageRelease(release, pkg._id) ||
+      (args.version !== undefined && release.version !== args.version)
+    )
+      return null;
+    if (getPackageDownloadSecurityBlock(release)) return { blocked: true as const };
+    // Authority, exact release selection and immutable display data share the same DB snapshot.
+    // A stale row is a binding error, not permission to try alternate bytes.
+    const stored = await ctx.db
+      .query("templateDisplaySnapshots")
+      .withIndex("by_release", (q) => q.eq("releaseId", release._id))
+      .unique();
+    let projection = !stored
+      ? null
+      : stored.packageId === pkg._id &&
+          stored.schemaVersion === 1 &&
+          sameTemplateDisplayBinding(templateDisplayBinding(pkg.name, release), stored.binding)
+        ? stored.data
+        : ("invalid" as const);
+    // A large legacy archive cannot be opened for display. Check its immutable storage
+    // size and SHA-256 without retrieving the bytes; mismatches are never capacity fallbacks.
+    if (
+      !stored &&
+      release.clawpackSize &&
+      release.clawpackSize > MAX_TEMPLATE_DISPLAY_ARCHIVE_BYTES &&
+      release.clawpackStorageId
+    ) {
+      const file = await ctx.db.system.get("_storage", release.clawpackStorageId);
+      if (
+        !file ||
+        file.size !== release.clawpackSize ||
+        !release.clawpackSha256 ||
+        !matchesStorageSha256(file.sha256, release.clawpackSha256)
+      )
+        projection = "invalid";
+    }
+    const {
+      _id,
+      version,
+      createdAt,
+      icon,
+      artifactKind,
+      clawpackStorageId,
+      clawpackSize,
+      clawpackSha256,
+      npmIntegrity,
+      npmShasum,
+      npmTarballName,
+      sha256hash,
+      llmAnalysis,
+      verification,
+      staticScan,
+      manualModeration,
+    } = release;
+    const unpinnedPreview =
+      !projection && args.version === undefined && release.clawManifestSummary?.schemaVersion === 1
+        ? selectTemplateDetailRelease(publicPackage, release)
+        : null;
+    return {
+      projection,
+      // For an unprojected release, the trusted publication summary and exact manifest
+      // envelope are the evidence of supported grammar when bounded inflation cannot finish.
+      legacyPreview: unpinnedPreview?.file
+        ? {
+            profileCount: release.clawManifestSummary?.profiles?.count ?? 0,
+            size: unpinnedPreview.file.size,
+            sha256: unpinnedPreview.file.sha256,
+          }
+        : null,
+      capacityMetadataEligible:
+        args.version === undefined &&
+        release.clawManifestSummary?.schemaVersion === 1 &&
+        (projection !== null || unpinnedPreview !== null),
+      package: publicPackage,
+      owner,
+      tags: await readPublishedPackageTags(ctx, pkg, latestRelease),
+      release: {
+        _id,
+        version,
+        createdAt,
+        icon,
+        artifactKind,
+        clawpackStorageId,
+        clawpackSize,
+        clawpackSha256,
+        npmIntegrity,
+        npmShasum,
+        npmTarballName,
+        sha256hash,
+        llmAnalysis,
+        verification,
+        staticScan,
+        manualModeration,
+      },
+    };
+  },
+});
+
 export const getByNameForViewerInternal = internalQuery({
   args: {
     name: v.string(),
     viewerUserId: v.optional(v.id("users")),
+    includeTemplateDetail: v.optional(v.boolean()),
   },
   handler: readPackageForViewer,
 });
-
-export async function readPackageForViewer(
-  ctx: QueryCtx,
-  args: { name: string; viewerUserId?: Id<"users"> },
-) {
-  const snapshot = await readPackageSnapshotForViewer(ctx, args);
-  if (!snapshot) return null;
-  const { publicPackage, latestRelease, owner, pkg } = snapshot;
-  return {
-    package: publicPackage,
-    latestRelease: isPublishedPackageRelease(latestRelease)
-      ? toPublicPackageRelease(latestRelease, pkg.family)
-      : null,
-    owner,
-  };
-}
-
-async function readPackageSnapshotForViewer(
-  ctx: QueryCtx,
-  args: { name: string; viewerUserId?: Id<"users"> },
-) {
-  const pkg = await getReadablePackageByName(ctx, args.name, args.viewerUserId);
-  if (!pkg) return null;
-  const latestRelease = pkg.latestReleaseId ? await ctx.db.get(pkg.latestReleaseId) : null;
-  const publicPackage = toPublicPackage(pkg, latestRelease);
-  if (!publicPackage) return null;
-  const owner = await toPublicPublisherWithOfficial(
-    ctx,
-    await getOwnerPublisher(ctx, {
-      ownerPublisherId: pkg.ownerPublisherId,
-      ownerUserId: pkg.ownerUserId,
-    }),
-  );
-  return { pkg, publicPackage, latestRelease, owner };
-}
 
 export const getPluginDetailForViewerInternal = internalQuery({
   args: {
@@ -2802,36 +2781,6 @@ export const getVersionPublicationStateInternal = internalQuery({
   },
 });
 
-async function readPackageReleaseSnapshotForViewer(
-  ctx: QueryCtx,
-  args: {
-    name: string;
-    packageId?: Id<"packages">;
-    viewerUserId?: Id<"users">;
-  } & PackageReleaseSelector,
-) {
-  const pkg = await getReadablePackageByName(ctx, args.name, args.viewerUserId);
-  if (!pkg || (args.packageId && pkg._id !== args.packageId)) return null;
-  const release = await selectPublishedPackageRelease(ctx, pkg, args);
-  if (!release) return null;
-  const latestRelease =
-    pkg.latestReleaseId === release._id
-      ? release
-      : pkg.latestReleaseId
-        ? await ctx.db.get(pkg.latestReleaseId)
-        : null;
-  const publicPackage = toPublicPackage(pkg, latestRelease);
-  return publicPackage
-    ? {
-        package: {
-          ...publicPackage,
-          family: toPublicPackageFamily(resolvePackageReleaseFamily(pkg.family, release)),
-        },
-        release,
-      }
-    : null;
-}
-
 export const getReleaseForViewerInternal = internalQuery({
   args: {
     name: v.string(),
@@ -2842,27 +2791,6 @@ export const getReleaseForViewerInternal = internalQuery({
   },
   handler: readPackageReleaseSnapshotForViewer,
 });
-
-export async function readPackageVersionForViewer(
-  ctx: QueryCtx,
-  args: { name: string; version: string; viewerUserId?: Id<"users"> },
-) {
-  const snapshot = await readPackageReleaseSnapshotForViewer(ctx, args);
-  if (!snapshot) return null;
-  const { package: pkg, release } = snapshot;
-  return {
-    package: pkg,
-    version: {
-      ...toPublicPackageRelease(release, toStoredPackageFamily(pkg.family)),
-      // Keep download authority internal: the public Template projection omits
-      // reviewer notes, but both archive routers must still enforce moderation.
-      manualModeration: release.manualModeration,
-      staticScan: release.staticScan,
-      // Internal HTTP handlers need the opaque storage id to stream exact ClawPack bytes.
-      ...(release.clawpackStorageId ? { clawpackStorageId: release.clawpackStorageId } : {}),
-    },
-  };
-}
 
 // Revalidate export selections after pagination, before an action reads storage.
 // Small batches bound full release-document reads; IDs never confer public access.
@@ -2973,13 +2901,26 @@ export const getVersionSecurityByNameForViewerInternal = internalQuery({
     const publicDownloadBlocked =
       isPackageBlockedFromPublic(publicPackage.scanStatus) &&
       !(await viewerCanAccessPackageOwner(ctx, pkg, args.viewerUserId));
+    const family = toPublicPackageFamily(resolvePackageReleaseFamily(pkg.family, release));
+    // Only an unscoped Template needs its owner to address the publisher-scoped
+    // audit page; every other read keeps this install-path query owner-free.
+    const ownerHandle =
+      family === "template" && !publicPackage.name.startsWith("@")
+        ? ((
+            await getOwnerPublisher(ctx, {
+              ownerPublisherId: pkg.ownerPublisherId,
+              ownerUserId: pkg.ownerUserId,
+            })
+          )?.handle ?? null)
+        : null;
     return {
       package: {
         ...publicPackage,
-        family: toPublicPackageFamily(resolvePackageReleaseFamily(pkg.family, release)),
+        family,
         publicDownloadBlocked,
       },
       version: toPublicPackageRelease(release, pkg.family),
+      ownerHandle,
     };
   },
 });
@@ -3968,7 +3909,7 @@ async function listPackagePageImpl(
   }
   const category =
     args.family === "claw"
-      ? args.category && (isTemplateCategorySlug(args.category) || args.category === "other")
+      ? args.category && isTemplateCategoryFilterSlug(args.category)
         ? args.category
         : undefined
       : isPluginCategorySlug(args.category)
@@ -4599,7 +4540,7 @@ async function searchPackagesImpl(
   if (!queryText) return [];
   const category =
     args.family === "claw"
-      ? args.category && (isTemplateCategorySlug(args.category) || args.category === "other")
+      ? args.category && isTemplateCategoryFilterSlug(args.category)
         ? args.category
         : undefined
       : isPluginCategorySlug(args.category)
@@ -4626,11 +4567,11 @@ async function searchPackagesImpl(
     return item;
   };
   if (args.highlightedOnly) {
-    const highlightedEntries = await fetchHighlightedPackageEntries(ctx, {
-      ...args,
-      category,
-      topic,
-    });
+    const highlightedEntries = await fetchHighlightedPackageEntries(
+      ctx,
+      { ...args, category, topic },
+      "explicit-featured",
+    );
     const entries = highlightedEntries
       .filter(({ digest }) => digestMatchesFilters(digest, { ...args, category, topic }))
       .filter(({ digest }) =>
@@ -4694,7 +4635,8 @@ async function searchPackagesImpl(
   const shouldRecallOfficial =
     args.isOfficial === undefined && args.channel !== "community" && args.channel !== "private";
   const highlighted =
-    batchReads?.highlighted ?? fetchHighlightedPackageEntries(ctx, { ...args, category, topic });
+    batchReads?.highlighted ??
+    fetchHighlightedPackageEntries(ctx, { ...args, category, topic }, "automatic");
   const official =
     batchReads?.official ??
     (shouldRecallOfficial
@@ -8531,10 +8473,12 @@ async function publishPackageImpl(
         scanStatus: initialScanStatus,
       }
     : undefined;
-  const icon = await resolvePackageIcon(ctx, {
-    files,
-    ...(trustedOpenClawPlugin ? { trustedSource: verification } : {}),
-  });
+  const icon = validatedTemplate
+    ? await resolveTemplatePackageIcon(ctx, { files, manifest: validatedTemplate.manifest })
+    : await resolvePackageIcon(ctx, {
+        files,
+        ...(trustedOpenClawPlugin ? { trustedSource: verification } : {}),
+      });
   const pluginManifestSummary =
     family === "claw"
       ? undefined
@@ -8572,7 +8516,7 @@ async function publishPackageImpl(
     files,
     integritySha256,
     sha256hash: legacyZipSha256,
-    artifactKind: payload.artifact?.kind ?? "legacy-zip",
+    artifactKind: payload.artifact?.kind ?? ("legacy-zip" as const),
     clawpackStorageId: payload.artifact?.storageId as Id<"_storage"> | undefined,
     clawpackSha256: payload.artifact?.sha256 ?? legacyZipSha256,
     clawpackSize: payload.artifact?.size ?? legacyZipBytes.byteLength,
@@ -8596,6 +8540,14 @@ async function publishPackageImpl(
     trustedPublishTokenId: auth.kind === "github-actions" ? auth.publishToken._id : undefined,
     trustedPublishInventoryDigest: auth.kind === "github-actions" ? inventoryDigest : undefined,
   };
+  // Staged marker files support the publish pipeline, but the display view must describe
+  // the exact stored tarball. Unsupported archives retain the existing read-time behavior.
+  const displayBinding = family === "claw" ? templateDisplayBinding(name, packageInsertArgs) : null;
+  const verifiedDisplay = displayBinding
+    ? await (
+        await import("./lib/templateDisplayArchive")
+      ).readVerifiedTemplateDisplayArchive(ctx.storage, displayBinding)
+    : null;
   // This action owns only ZIPs it generates; caller uploads and adopted release archives survive.
   const storeLegacyZipIfNeeded = async () => {
     if (payload.artifact?.kind === "npm-pack" || packageInsertArgs.clawpackStorageId) {
@@ -8651,6 +8603,9 @@ async function publishPackageImpl(
       createdNewParent?: boolean;
     }>(ctx, internalRefs.packages.insertReleaseInternal, {
       ...packageInsertArgs,
+      ...(displayBinding && verifiedDisplay?.ok
+        ? { verifiedTemplateDisplay: { binding: displayBinding, data: verifiedDisplay.data } }
+        : {}),
       publicationStatus: "pending",
     }),
   );
@@ -9001,11 +8956,10 @@ export const finalizePackagePublishAttemptInternal = internalAction({
               finalizationClaimId: claimId,
               ...trustedPublishAuthorization,
             })
-          : await runMutationRef(
-              ctx,
-              internalRefs.packages.insertReleaseInternal,
-              claim.packageInsertArgs,
-            );
+          : await runMutationRef(ctx, internalRefs.packages.insertReleaseInternal, {
+              ...(claim.packageInsertArgs as Record<string, unknown>),
+              publishAttemptId: claim.attemptId,
+            });
     } catch (error) {
       if (claim.releaseId !== undefined) {
         await releasePackagePublishAttemptFinalizationClaim(ctx, claim.attemptId, claimId, error);
@@ -10591,6 +10545,10 @@ export const ingestPackageInspectorScanResultsInternal = internalMutation({
     ) {
       throw new ConvexError("Package release not found");
     }
+    // Inspector runs native-plugin package checks on every upload. Bundle
+    // plugins have no package.json by design, so drop those findings here,
+    // before they are stored or decide the scan outcome.
+    const findings = filterPackageInspectorFindingsForFamily(pkg.family, args.findings);
     const result = args.inspectionFailed
       ? { ok: true as const, inserted: 0, shouldEmailOwner: false }
       : await insertPackageInspectorFindings(ctx, {
@@ -10604,7 +10562,7 @@ export const ingestPackageInspectorScanResultsInternal = internalMutation({
           inspectorVersion: args.inspectorVersion,
           targetOpenClawVersion: args.targetOpenClawVersion,
           notifyOwners: args.notifyOwners,
-          findings: args.findings,
+          findings,
         });
     const { inspectorVersion, targetOpenClawVersion } = args;
     if (inspectorVersion && targetOpenClawVersion) {
@@ -10612,7 +10570,7 @@ export const ingestPackageInspectorScanResultsInternal = internalMutation({
         ? args.failure?.reason === "timeout"
           ? "timeout"
           : "tool_failure"
-        : args.findings.length > 0
+        : findings.length > 0
           ? "findings"
           : "clean";
       const sdkUsage = await recordPackageInspectorScan(ctx, {
@@ -10688,6 +10646,16 @@ function stringArrayPendingField(metadata: Record<string, unknown>, field: strin
   return Array.isArray(value)
     ? value.filter((entry): entry is string => typeof entry === "string")
     : undefined;
+}
+
+// Staged Template categories were computed when the release was staged, possibly under an
+// earlier taxonomy. Promotion applies the part of the current rule a mutation can: keep only
+// the first category when it is current. Otherwise the staged list is left as it is, because
+// a mutation cannot classify, and an untouched list still matches what a category backfill
+// expects where a substituted "other" would not.
+function promotedTemplateCategories(staged: string[] | undefined) {
+  const first = resolveDeclaredTemplateCategory(staged);
+  return first ? [first] : staged;
 }
 
 type PackageReleaseTagCleanupAssignment = {
@@ -10944,6 +10912,74 @@ async function schedulePackageReleaseTagCleanup(
   });
 }
 
+// Only called by a real attempt's new release insert or pending→published mutation.
+// Scheduling here commits with visibility, even if later finalization followups retry.
+async function scheduleTemplatePublishedEmail(
+  ctx: MutationCtx,
+  attemptId: Id<"publishAttempts">,
+  release: Doc<"packageReleases">,
+  publishedAt: number,
+) {
+  if (
+    !isPublishedPackageRelease(release) ||
+    isPackageBlockedFromPublic(resolvePackageReleaseScanStatus(release))
+  )
+    return;
+  const attempt = await ctx.db.get(attemptId);
+  if (
+    !attempt ||
+    attempt.kind !== "package" ||
+    attempt.status !== "finalizing" ||
+    attempt.userId !== release.createdBy ||
+    attempt.version !== release.version ||
+    (attempt.packageReleaseId && attempt.packageReleaseId !== release._id) ||
+    (release.publishAttemptId && release.publishAttemptId !== attemptId) ||
+    attempt.artifactFingerprint !==
+      (release.clawManifestSummary ? release.clawpackSha256 : release.integritySha256)
+  )
+    return;
+  const pkg = await getReadablePackageByName(ctx, attempt.slug);
+  if (!pkg || pkg.family !== "claw" || pkg._id !== release.packageId) return;
+  const user = await ctx.db.get(attempt.userId);
+  const to = user?.email?.trim();
+  if (!to || user?.deletedAt || user?.deactivatedAt) return;
+  const owner = await getOwnerPublisher(ctx, pkg);
+  const handle = normalizePublisherHandle(owner?.handle);
+  if (
+    !handle ||
+    !PUBLISHER_HANDLE_PATTERN.test(handle) ||
+    getPackageScopeOwnerMismatch(pkg.name, handle)
+  )
+    return;
+  const path = buildTemplateDetailHref(pkg.name, handle);
+  if (!path) return;
+  if (!pkg.name.startsWith("@")) {
+    // An exact scoped package takes precedence over an unscoped Template alias.
+    // Don't email a working link that actually opens a different publisher artifact.
+    const canonical = await getReadablePackageByName(ctx, `@${handle}/${pkg.name}`);
+    if (canonical && canonical._id !== pkg._id && !hasNoPublishedPackageVersions(canonical)) return;
+  }
+  // A permitted suspicious verdict, a manual approval or an absent report isn't a clean audit.
+  const auditPassed =
+    attempt.checks.trufflehog.status === "clean" &&
+    attempt.checks.clawscan.status === "clean" &&
+    normalizePackageScanStatus(release.llmAnalysis?.verdict ?? release.llmAnalysis?.status) ===
+      "clean";
+  await ctx.scheduler.runAfter(0, internal.emailsNode.sendTemplatePublicationOutcomeInternal, {
+    to,
+    attemptId,
+    outcome: "published",
+    releaseId: release._id,
+    publishedAt,
+    auditPassed,
+    // Transactional mail must not use a request, archive or publisher-supplied origin.
+    templateUrl: "https://clawhub.ai" + path,
+    packageName: pkg.name,
+    displayName: release.clawManifestSummary?.agent.name || attempt.displayName,
+    version: release.version,
+  });
+}
+
 export const publishPendingReleaseInternal = internalMutation({
   args: {
     releaseId: v.id("packageReleases"),
@@ -11142,7 +11178,9 @@ export const publishPendingReleaseInternal = internalMutation({
       summary: shouldPromoteLatest ? release.summary : pkg.summary,
       icon: shouldPromoteLatest ? release.icon : pkg.icon,
       categories: shouldPromoteLatest
-        ? stringArrayPendingField(metadata, "categories")
+        ? packageFamily === "claw"
+          ? promotedTemplateCategories(stringArrayPendingField(metadata, "categories"))
+          : stringArrayPendingField(metadata, "categories")
         : pkg.categories,
       topics: shouldPromoteLatest ? stringArrayPendingField(metadata, "topics") : pkg.topics,
       ...(shouldPromoteLatest
@@ -11181,6 +11219,9 @@ export const publishPendingReleaseInternal = internalMutation({
       updatedAt: now,
     });
     await schedulePackageReleaseTagCleanup(ctx, pkg._id, cleanupAssignments);
+    if (packageFamily === "claw" && args.publishAttemptId) {
+      await scheduleTemplatePublishedEmail(ctx, args.publishAttemptId, publishedRelease, now);
+    }
 
     return {
       ok: true as const,
@@ -11206,6 +11247,8 @@ export const insertReleaseInternal = internalMutation({
     ),
     version: v.string(),
     publicationStatus: v.optional(v.union(v.literal("pending"), v.literal("published"))),
+    // Only legacy attempts insert directly at finalization; seeds and repairs do not notify.
+    publishAttemptId: v.optional(v.id("publishAttempts")),
     changelog: v.string(),
     icon: v.optional(v.string()),
     tags: v.array(v.string()),
@@ -11246,6 +11289,9 @@ export const insertReleaseInternal = internalMutation({
     categoryClassification: v.optional(pluginCategoryClassificationValidator),
     clawManifestSummary: v.optional(v.any()),
     templateInventory: packageTemplateInventoryValidator,
+    verifiedTemplateDisplay: v.optional(
+      v.object({ binding: templateDisplayBindingValidator, data: templateDisplayDataValidator }),
+    ),
     source: v.optional(v.any()),
     trustedPublishTokenId: v.optional(v.id("packagePublishTokens")),
     trustedPublishInventoryDigest: v.optional(v.string()),
@@ -11592,6 +11638,11 @@ export const insertReleaseInternal = internalMutation({
       createdAt: now,
     });
 
+    // Write once when adopting the release, not on retries or when its visibility changes.
+    if (args.family === "claw" && args.verifiedTemplateDisplay) {
+      const { binding, data } = args.verifiedTemplateDisplay;
+      await writeTemplateDisplaySnapshot(ctx, releaseId, binding, data);
+    }
     const pkg = existing ?? (await ctx.db.get(pkgId));
     if (!pkg) throw new ConvexError("Package insert failed");
     if (pendingPublication) {
@@ -11661,6 +11712,10 @@ export const insertReleaseInternal = internalMutation({
       updatedAt: now,
     });
     await schedulePackageReleaseTagCleanup(ctx, pkgId, cleanupAssignments);
+    if (args.family === "claw" && args.publishAttemptId) {
+      const release = await ctx.db.get(releaseId);
+      if (release) await scheduleTemplatePublishedEmail(ctx, args.publishAttemptId, release, now);
+    }
 
     return {
       ok: true as const,
@@ -12239,31 +12294,6 @@ export const setBatch = mutation({
     await setPackageFeaturedForActor(ctx, user, pkg, nextBatch === "highlighted");
   },
 });
-
-export async function setPackageFeaturedForActor(
-  ctx: MutationCtx,
-  actor: Doc<"users">,
-  pkg: Doc<"packages">,
-  featured: boolean,
-) {
-  const now = Date.now();
-  const changed = featured
-    ? await upsertPackageBadge(ctx, pkg, "highlighted", actor._id, now)
-    : await removePackageBadge(ctx, pkg._id, "highlighted");
-  const result = { ok: true as const, featured, packageId: pkg._id, name: pkg.name };
-  if (!changed) return result;
-
-  await ctx.db.insert("auditLogs", {
-    actorUserId: actor._id,
-    action: "package.badge.highlighted",
-    targetType: "package",
-    targetId: pkg._id,
-    metadata: { highlighted: featured },
-    createdAt: now,
-  });
-
-  return result;
-}
 
 export const setPackageFeaturedForUserInternal = internalMutation({
   args: {

@@ -2,11 +2,12 @@
 /* @vitest-environment edge-runtime */
 import { convexTest } from "convex-test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { sha256Hex } from "../src/__tests__/helpers/hash";
 import { useEnvironment } from "../src/__tests__/helpers/skillsShEnvironment";
 import { api, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import canarySkillMarkdown from "./fixtures/patrick-html-canary-SKILL.txt?raw";
-import { extractDigestFields } from "./lib/skillSearchDigest";
+import { extractDigestFields } from "./lib/skillSearchDigestProjection";
 import schema from "./schema";
 
 const modules = import.meta.glob("./**/*.ts");
@@ -92,15 +93,6 @@ async function runCanary(t: CatalogTest) {
     runId: started.runId,
   });
   return { runId: started.runId, run };
-}
-
-async function sha256Hex(value: Blob | string) {
-  const bytes =
-    typeof value === "string"
-      ? new TextEncoder().encode(value)
-      : new Uint8Array(await value.arrayBuffer());
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function storeCanaryArtifact(t: CatalogTest, content = canarySkillMarkdown) {

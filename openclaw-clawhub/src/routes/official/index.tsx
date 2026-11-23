@@ -15,6 +15,7 @@ import { Button } from "../../components/ui/button";
 import { convexHttp } from "../../convex/client";
 import type { PublicPublisherListItem } from "../../lib/publicUser";
 import { getClawHubSiteUrl, SITE_NAME } from "../../lib/site";
+import { useLoadMoreObserver } from "../../lib/useLoadMoreObserver";
 
 type OfficialSearchState = {
   q?: string;
@@ -97,13 +98,12 @@ function OfficialIndex() {
   const navigate = Route.useNavigate();
   const result = Route.useLoaderData() as OfficialLoaderResult;
   const [query, setQuery] = useState(search.q ?? "");
-  const [publishers, setPublishers] = useState(result.page);
-  const [nextCursor, setNextCursor] = useState<string | null>(
-    result.isDone ? null : result.continueCursor,
-  );
-  const [isLoadingMore, setIsLoadingMore] = useState(false);
-  const loadMoreRef = useRef<HTMLDivElement | null>(null);
-  const loadMoreInFlightRef = useRef(false);
+  const [{ publishers, nextCursor, isLoadingMore }, setPagination] = useState({
+    publishers: result.page,
+    nextCursor: result.isDone ? null : result.continueCursor,
+    isLoadingMore: false,
+  });
+  const loadMoreRequestRef = useRef<symbol | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const searchNavigateTimer = useRef<number>(0);
   const canLoadMore = Boolean(nextCursor);
@@ -111,10 +111,12 @@ function OfficialIndex() {
   useEffect(() => {
     window.clearTimeout(searchNavigateTimer.current);
     setQuery(search.q ?? "");
-    setPublishers(result.page);
-    setNextCursor(result.isDone ? null : result.continueCursor);
-    setIsLoadingMore(false);
-    loadMoreInFlightRef.current = false;
+    loadMoreRequestRef.current = null;
+    setPagination({
+      publishers: result.page,
+      nextCursor: result.isDone ? null : result.continueCursor,
+      isLoadingMore: false,
+    });
   }, [result, search.q]);
 
   useEffect(() => {
@@ -170,38 +172,30 @@ function OfficialIndex() {
   });
 
   const loadMore = useCallback(async () => {
-    if (!nextCursor || loadMoreInFlightRef.current) return;
-    loadMoreInFlightRef.current = true;
-    setIsLoadingMore(true);
+    if (!nextCursor || loadMoreRequestRef.current) return;
+    const request = Symbol();
+    loadMoreRequestRef.current = request;
+    setPagination((previous) => ({ ...previous, isLoadingMore: true }));
     try {
       const page = await loadOfficialOrganizationsPage({
         cursor: nextCursor,
         query: search.q,
       });
-      setPublishers((previous) => [...previous, ...page.page]);
-      setNextCursor(page.isDone ? null : page.continueCursor);
+      if (loadMoreRequestRef.current !== request) return;
+      setPagination((previous) => ({
+        ...previous,
+        publishers: [...previous.publishers, ...page.page],
+        nextCursor: page.isDone ? null : page.continueCursor,
+      }));
     } finally {
-      setIsLoadingMore(false);
-      loadMoreInFlightRef.current = false;
+      if (loadMoreRequestRef.current === request) {
+        loadMoreRequestRef.current = null;
+        setPagination((previous) => ({ ...previous, isLoadingMore: false }));
+      }
     }
   }, [nextCursor, search.q]);
 
-  useEffect(() => {
-    if (!canLoadMore || typeof IntersectionObserver === "undefined") return () => {};
-    const target = loadMoreRef.current;
-    if (!target) return () => {};
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          observer.disconnect();
-          void loadMore();
-        }
-      },
-      { rootMargin: "200px" },
-    );
-    observer.observe(target);
-    return () => observer.disconnect();
-  }, [canLoadMore, loadMore]);
+  const loadMoreRef = useLoadMoreObserver(canLoadMore, loadMore);
 
   return (
     <main className="browse-page browse-page-borderless-header official-browse-page">

@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import mime from "mime";
 import semver from "semver";
 import { parseClawPack } from "../../clawpack.js";
+import { buildGitHubFolderContentHash, hashFileInventory } from "../../fileInventory.js";
 import {
   apiRequest,
   apiRequestForm,
@@ -62,12 +63,13 @@ import {
   validateOpenClawExternalCodePluginPackageContents,
   validateOpenClawExternalCodePluginPackageJson,
 } from "../../schema/index.js";
-import { buildGitHubFolderContentHash, hashSkillFiles } from "../../skills.js";
 import { getOptionalAuthToken, requireAuthToken } from "../authToken.js";
+import { pathExists } from "../fs.js";
+import { resolveGitHubPublishSource } from "../githubSource.js";
 import { withLoaderErrorHandling } from "../loader.js";
 import { writeJsonIfRequested } from "../output.js";
 import { getRegistry } from "../registry.js";
-import { titleCase } from "../slug.js";
+import { displayNameFromArchive, titleCase } from "../slug.js";
 import type { GlobalOpts } from "../types.js";
 import {
   createCrabLoader,
@@ -80,7 +82,6 @@ import {
 import {
   createGitHubRetryBudget,
   fetchGitHubSource,
-  normalizeGitHubRepo,
   resolveLocalGitInfo,
   resolveSourceInput,
 } from "./github.js";
@@ -257,7 +258,6 @@ type PackagePublishPayload = {
 
 type PackagePublishPlan = {
   folder: string;
-  cleanup?: () => Promise<void>;
   filesOnDisk: PackageFile[];
   clawpackOnDisk?: PackageFile;
   packageJson?: unknown;
@@ -742,8 +742,8 @@ export async function cmdValidatePackage(
 
 async function createPluginInspectorConfigIfNeeded(sourcePath: string) {
   if (
-    (await fileExists(join(sourcePath, "plugin-inspector.config.json"))) ||
-    (await fileExists(join(sourcePath, ".plugin-inspector.json")))
+    (await pathExists(join(sourcePath, "plugin-inspector.config.json"))) ||
+    (await pathExists(join(sourcePath, ".plugin-inspector.json")))
   ) {
     return null;
   }
@@ -777,10 +777,6 @@ async function createPluginInspectorConfigIfNeeded(sourcePath: string) {
     )}\n`,
   );
   return { dir: configDir, path: configPath };
-}
-
-async function fileExists(path: string) {
-  return Boolean(await stat(path).catch(() => null));
 }
 
 function hasPackagePluginInspectorConfig(packageJson: Record<string, unknown> | null) {
@@ -949,9 +945,11 @@ export async function cmdPublishPackage(
     ? resolvePackagePublishWaitTimeout(options)
     : DEFAULT_PACKAGE_PUBLISH_WAIT_TIMEOUT_SECONDS;
 
-  let plan: PackagePublishPlan | undefined;
+  const cleanups: Array<() => Promise<void>> = [];
   try {
-    plan = await preparePackagePublishPlan(opts, sourceArg, options);
+    const plan = await preparePackagePublishPlan(opts, sourceArg, options, (cleanup) => {
+      cleanups.unshift(cleanup);
+    });
 
     if (options.categories !== undefined && plan.payload.family !== "template") {
       console.warn(
@@ -1001,7 +999,7 @@ export async function cmdPublishPackage(
       const trustedToolingBoundary =
         runtime.revalidateTrustedTooling !== undefined ||
         Boolean(process.env.TRUSTED_TOOLING_IDENTITY_JSON?.trim());
-      const inventoryDigest = buildGitHubFolderContentHash(hashSkillFiles(plan.filesOnDisk).files);
+      const inventoryDigest = buildGitHubFolderContentHash(hashFileInventory(plan.filesOnDisk));
       let resolvedPublishToken = await resolvePackagePublishToken({
         registry,
         packageName: plan.payload.name,
@@ -1158,7 +1156,7 @@ export async function cmdPublishPackage(
       throw error;
     }
   } finally {
-    await plan?.cleanup?.();
+    for (const cleanup of cleanups) await cleanup();
   }
 }
 
@@ -1816,6 +1814,268 @@ export async function cmdPackageModerationStatus(
   if (result.latestRelease.moderationReason) {
     console.log(`  note: ${result.latestRelease.moderationReason}`);
   }
+}
+
+type PackageAuditFinding = {
+  id?: string;
+  severity: string;
+  message: string;
+  title?: string;
+  description?: string;
+  remediation?: string;
+  file?: string;
+  startLine?: number;
+};
+
+type PackageAuditScannerReport = {
+  scanner: "aig" | "skillspector" | "llm" | "endor";
+  stored: boolean;
+  status?: string;
+  issueCount?: number;
+  shownCount?: number;
+  summary?: string;
+  verdict?: string;
+  guidance?: string;
+  findings?: PackageAuditFinding[];
+};
+
+type PackageAuditReport = {
+  name: string;
+  version: string;
+  family: string;
+  reports: PackageAuditScannerReport[];
+};
+
+export async function cmdPackageAudit(
+  opts: GlobalOpts,
+  packageName: string,
+  options: { version?: string; json?: boolean } = {},
+) {
+  const trimmed = normalizePackageNameOrFail(packageName);
+  const version = options.version?.trim();
+  if (!version) {
+    fail(
+      "Pass --version. Audit findings are for one exact version, not the public latest version.",
+    );
+  }
+  const registry = await getRegistry(opts, { cache: true });
+  const token = await getOptionalAuthToken(registry);
+  const detail = await apiRequestPackageVersion(registry, trimmed, version, token);
+  if (!detail.package || !detail.version) fail("Version not found");
+  const report = buildPackageAuditReport(detail.package, detail.version);
+  if (options.json) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return;
+  }
+  printPackageAudit(report);
+}
+
+function buildPackageAuditReport(
+  pkg: { name: string; family: string },
+  version: NonNullable<PackageVersionResponse["version"]>,
+): PackageAuditReport {
+  return {
+    name: pkg.name,
+    version: version.version,
+    family: pkg.family,
+    reports: [
+      aigAuditReport(version.aigAnalysis),
+      skillSpectorAuditReport(version.skillSpectorAnalysis),
+      llmAuditReport(version.llmAnalysis),
+      ...(pkg.family === "code-plugin" ? [endorAuditReport(version.endorAnalysis)] : []),
+    ],
+  };
+}
+
+function endorAuditReport(
+  analysis: NonNullable<PackageVersionResponse["version"]>["endorAnalysis"],
+): PackageAuditScannerReport {
+  if (!analysis) return { scanner: "endor", stored: false };
+  if (analysis.status !== "completed") {
+    return { scanner: "endor", stored: true, status: analysis.status, summary: analysis.reason };
+  }
+  return {
+    scanner: "endor",
+    stored: true,
+    status: analysis.status,
+    issueCount: analysis.reachableFunctionCount,
+    shownCount: analysis.findings.length,
+    findings: analysis.findings.map(({ severity, summary }) => ({ severity, message: summary })),
+  };
+}
+
+function aigAuditReport(
+  analysis: Parameters<typeof buildPackageAuditReport>[1]["aigAnalysis"],
+): PackageAuditScannerReport {
+  if (!analysis) return { scanner: "aig", stored: false };
+  return {
+    scanner: "aig",
+    stored: true,
+    status: analysis.status,
+    issueCount: analysis.issueCount,
+    shownCount: analysis.findings.length,
+    ...(analysis.summary ? { summary: analysis.summary } : {}),
+    findings: analysis.findings.map((finding) => {
+      const title = presentText(finding.title);
+      const description = presentText(finding.description);
+      const remediation = presentText(finding.remediation);
+      return {
+        id: finding.ruleId,
+        severity: finding.level,
+        ...(title ? { title } : {}),
+        message: finding.message,
+        ...(description ? { description } : {}),
+        ...(remediation ? { remediation } : {}),
+        ...(finding.file ? { file: finding.file } : {}),
+        ...(finding.startLine ? { startLine: finding.startLine } : {}),
+      };
+    }),
+  };
+}
+
+function skillSpectorAuditReport(
+  analysis: Parameters<typeof buildPackageAuditReport>[1]["skillSpectorAnalysis"],
+): PackageAuditScannerReport {
+  if (!analysis) return { scanner: "skillspector", stored: false };
+  return {
+    scanner: "skillspector",
+    stored: true,
+    status: analysis.status,
+    issueCount: analysis.issueCount,
+    shownCount: analysis.issues.length,
+    ...(analysis.summary ? { summary: analysis.summary } : {}),
+    findings: analysis.issues.map((issue) => ({
+      id: issue.issueId,
+      severity: issue.severity,
+      message: issue.explanation,
+      ...(issue.file ? { file: issue.file } : {}),
+      ...(issue.startLine ? { startLine: issue.startLine } : {}),
+    })),
+  };
+}
+
+function llmAuditReport(
+  analysis: Parameters<typeof buildPackageAuditReport>[1]["llmAnalysis"],
+): PackageAuditScannerReport {
+  if (!analysis) return { scanner: "llm", stored: false };
+  const findings = llmFindingLines(analysis);
+  const guidance = presentText(analysis.guidance);
+  const summary = presentText(analysis.summary);
+  return {
+    scanner: "llm",
+    stored: true,
+    status: analysis.status,
+    ...(analysis.verdict ? { verdict: analysis.verdict } : {}),
+    ...(summary ? { summary } : {}),
+    ...(guidance ? { guidance } : {}),
+    ...(findings.length > 0 ? { findings } : {}),
+  };
+}
+
+function llmFindingLines(
+  analysis: NonNullable<Parameters<typeof buildPackageAuditReport>[1]["llmAnalysis"]>,
+) {
+  const findings: PackageAuditFinding[] = [];
+  const explanation = presentText(analysis.findings);
+  if (explanation) {
+    findings.push({ id: "findings", severity: "report", message: explanation });
+  }
+  for (const dimension of analysis.dimensions ?? []) {
+    const detail = presentText(dimension.detail);
+    if (!detail) continue;
+    const label = presentText(dimension.label);
+    findings.push({
+      id: dimension.name,
+      severity: dimension.rating,
+      ...(label ? { title: label } : {}),
+      message: detail,
+    });
+  }
+  for (const concern of analysis.agenticRiskFindings ?? []) {
+    const line = llmConcernLine(concern);
+    if (line) findings.push(line);
+  }
+  return findings;
+}
+
+function llmConcernLine(concern: unknown): PackageAuditFinding | undefined {
+  if (!concern || typeof concern !== "object") return undefined;
+  const record = concern as Record<string, unknown>;
+  const evidence =
+    record.evidence && typeof record.evidence === "object"
+      ? (record.evidence as Record<string, unknown>)
+      : undefined;
+  const category = presentText(stringField(record, "categoryId"));
+  const title = presentText(stringField(record, "categoryLabel"));
+  const severity = presentText(stringField(record, "severity")) ?? "report";
+  const impact = presentText(stringField(record, "userImpact"));
+  const explanation = evidence ? presentText(stringField(evidence, "explanation")) : undefined;
+  const recommendation = presentText(stringField(record, "recommendation"));
+  const file = evidence ? presentText(stringField(evidence, "path")) : undefined;
+  const message = impact ?? explanation ?? recommendation;
+  if (!message) return undefined;
+  return {
+    id: category ?? title ?? "concern",
+    severity,
+    ...(title ? { title } : {}),
+    message,
+    ...(explanation && explanation !== message ? { description: explanation } : {}),
+    ...(recommendation ? { remediation: recommendation } : {}),
+    ...(file ? { file } : {}),
+  };
+}
+
+function stringField(record: Record<string, unknown>, key: string) {
+  const value = record[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function presentText(value: string | undefined) {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function printPackageAudit(report: PackageAuditReport) {
+  console.log(`${report.name}@${report.version}`);
+  console.log(`Family: ${report.family}`);
+  console.log(
+    "Stored scanner reports for this exact version. A missing report is not a clean scan.",
+  );
+  for (const scannerReport of report.reports) {
+    console.log(scannerLabel(scannerReport.scanner));
+    if (!scannerReport.stored) {
+      console.log("  not stored");
+      continue;
+    }
+    console.log(`  status: ${scannerReport.status}`);
+    if (scannerReport.verdict) console.log(`  verdict: ${scannerReport.verdict}`);
+    if (scannerReport.summary) console.log(`  summary: ${scannerReport.summary}`);
+    if (scannerReport.guidance) console.log(`  guidance: ${scannerReport.guidance}`);
+    if (scannerReport.issueCount !== undefined && scannerReport.shownCount !== undefined) {
+      console.log(
+        scannerReport.shownCount === scannerReport.issueCount
+          ? `  findings: ${scannerReport.issueCount}`
+          : `  findings: ${scannerReport.shownCount} of ${scannerReport.issueCount}`,
+      );
+    }
+    for (const finding of scannerReport.findings ?? []) {
+      const location = finding.file
+        ? ` ${finding.file}${finding.startLine ? `:${finding.startLine}` : ""}`
+        : "";
+      console.log(`  ${finding.severity}${finding.id ? ` ${finding.id}` : ""}${location}`);
+      if (finding.title) console.log(`    title: ${finding.title}`);
+      console.log(`    ${finding.message}`);
+      if (finding.description) console.log(`    description: ${finding.description}`);
+      if (finding.remediation) console.log(`    remediation: ${finding.remediation}`);
+    }
+  }
+}
+
+function scannerLabel(scanner: PackageAuditScannerReport["scanner"]) {
+  if (scanner === "aig") return "A.I.G";
+  if (scanner === "skillspector") return "SkillSpector";
+  if (scanner === "endor") return "Endor dependency reachability";
+  return "LLM judge";
 }
 
 export async function cmdPackagePublication(
@@ -2647,6 +2907,7 @@ async function preparePackagePublishPlan(
   opts: GlobalOpts,
   sourceArg: string,
   options: PackagePublishOptions,
+  registerCleanup: (cleanup: () => Promise<void>) => void,
 ): Promise<PackagePublishPlan> {
   const githubRetryBudget = createGitHubRetryBudget();
   const resolvedSource = await resolveSourceInput(sourceArg, {
@@ -2656,26 +2917,17 @@ async function preparePackagePublishPlan(
   });
   const sourceForFetch = applyGitHubSourcePath(resolvedSource, options.sourcePath);
   let folder = sourceForFetch.kind === "local" ? sourceForFetch.path : "";
-  let cleanup: (() => Promise<void>) | undefined;
   let inferredSource: InferredPublishSource | undefined;
   let clawpackOnDisk: PackageFile | undefined;
   let parsedClawpack: ReturnType<typeof parseClawPack> | undefined;
-  const addCleanup = (next: () => Promise<void>) => {
-    const previous = cleanup;
-    cleanup = async () => {
-      await next();
-      await previous?.();
-    };
-  };
-
   if (sourceForFetch.kind === "github") {
     const fetchSpinner = options.json
       ? null
       : createCrabLoader(`Fetching ${sourceForFetch.owner}/${sourceForFetch.repo}`);
     try {
       const fetched = await fetchGitHubSource(sourceForFetch, githubRetryBudget);
+      registerCleanup(fetched.cleanup);
       folder = fetched.dir;
-      cleanup = fetched.cleanup;
       inferredSource = fetched.source;
       fetchSpinner?.stop();
     } catch (error) {
@@ -2752,13 +3004,12 @@ async function preparePackagePublishPlan(
     packageJsonString(pluginManifest, "id") ||
     packageJsonString(bundleManifest, "id") ||
     basename(folder).trim().toLowerCase();
-  const displayName =
+  const declaredDisplayName =
     options.displayName?.trim() ||
     packageJsonString(pluginManifest, "name") ||
     packageJsonString(packageJson, "displayName") ||
-    packageJsonString(bundleManifest, "name") ||
-    readReadmeH1FromPackageFiles(filesOnDisk) ||
-    titleCase(basename(folder));
+    packageJsonString(bundleManifest, "name");
+  let templateAgentName: string | undefined;
   const ownerHandle = options.owner?.trim().replace(/^@+/, "");
   const version =
     options.version?.trim() ||
@@ -2769,7 +3020,6 @@ async function preparePackagePublishPlan(
   const source = buildSource(options, inferredSource);
 
   if (!name) fail("--name required");
-  if (!displayName) fail("--display-name required");
   if (!version) fail("--version required");
   if (family === "code-plugin" && !fileSet.has("openclaw.plugin.json")) {
     fail("openclaw.plugin.json required");
@@ -2803,35 +3053,39 @@ async function preparePackagePublishPlan(
     if (!validation.ok) {
       fail(validation.issues.map((issue) => `${issue.path}: ${issue.message}`).join(" "));
     }
+    templateAgentName = validation.value.manifest.agent.name?.trim() || undefined;
     if (!clawpackOnDisk) {
       fail("Template publication requires an already-built package tarball (.tgz)");
     }
   }
 
+  const displayName =
+    declaredDisplayName ||
+    templateAgentName ||
+    (family === "template" ? undefined : readReadmeH1FromPackageFiles(filesOnDisk)) ||
+    (parsedClawpack
+      ? displayNameFromArchive(basename(folder), parsedClawpack.packageVersion)
+      : titleCase(basename(folder)));
+  if (!displayName) fail("--display-name required");
+
   if (family === "code-plugin" && !clawpackOnDisk) {
     const packDestination = await mkdtemp(join(tmpdir(), "clawhub-clawpack-"));
-    let packed: PackedClawPack;
-    try {
-      packed = await createClawPackFromFolder({
-        sourcePath: folder,
-        packDestination,
-        cwd: opts.workdir,
-      });
-      if (packed.parsed.packageName !== name) {
-        fail(`ClawPack package name mismatch: expected ${name}, got ${packed.parsed.packageName}`);
-      }
-      if (packed.parsed.packageVersion !== version) {
-        fail(
-          `ClawPack package version mismatch: expected ${version}, got ${packed.parsed.packageVersion}`,
-        );
-      }
-    } catch (error) {
-      await rm(packDestination, { recursive: true, force: true });
-      throw error;
-    }
-    addCleanup(async () => {
+    registerCleanup(async () => {
       await rm(packDestination, { recursive: true, force: true });
     });
+    const packed = await createClawPackFromFolder({
+      sourcePath: folder,
+      packDestination,
+      cwd: opts.workdir,
+    });
+    if (packed.parsed.packageName !== name) {
+      fail(`ClawPack package name mismatch: expected ${name}, got ${packed.parsed.packageName}`);
+    }
+    if (packed.parsed.packageVersion !== version) {
+      fail(
+        `ClawPack package version mismatch: expected ${version}, got ${packed.parsed.packageVersion}`,
+      );
+    }
     clawpackOnDisk = packed.file;
     filesOnDisk = packed.parsed.entries.map((entry) => ({
       relPath: entry.path,
@@ -2870,23 +3124,17 @@ async function preparePackagePublishPlan(
         }
       : {}),
   };
-  try {
-    if (clawpackOnDisk) {
-      if (clawpackOnDisk.bytes.byteLength > MAX_PACKAGE_CLAWPACK_BYTES) {
-        fail(getClawPackSizeError(clawpackOnDisk.relPath));
-      }
-    } else {
-      assertPackageMultipartSize(JSON.stringify(payload), "files", filesOnDisk);
+  if (clawpackOnDisk) {
+    if (clawpackOnDisk.bytes.byteLength > MAX_PACKAGE_CLAWPACK_BYTES) {
+      fail(getClawPackSizeError(clawpackOnDisk.relPath));
     }
-  } catch (error) {
-    await cleanup?.();
-    throw error;
+  } else {
+    assertPackageMultipartSize(JSON.stringify(payload), "files", filesOnDisk);
   }
   const sourceLabel = describePublishSource(sourceForFetch, source, folder);
 
   return {
     folder,
-    cleanup,
     filesOnDisk,
     clawpackOnDisk,
     packageJson,
@@ -3050,7 +3298,10 @@ async function resolvePackagePublishToken(params: {
     if (params.spinner) {
       params.spinner.text = "Trusted publishing unavailable, falling back to ClawHub token";
     }
-    return { kind: "user" as const, token: await requireAuthToken(params.registry) };
+    // Do not let a missing fallback token hide the trusted-publishing failure.
+    const token = await getOptionalAuthToken(params.registry);
+    if (!token) throw error;
+    return { kind: "user" as const, token };
   }
 }
 
@@ -3062,20 +3313,17 @@ function buildSource(options: PackagePublishOptions, inferred?: InferredPublishS
   const rawPath = explicitPath !== undefined ? explicitPath : inferred?.path?.trim();
   if (!rawRepo && !rawCommit && !rawRef && !rawPath) return undefined;
   if (!rawRepo || !rawCommit) fail("--source-repo and --source-commit must be set together");
-  const repo = normalizeGitHubRepo(rawRepo);
-  if (!repo) fail("--source-repo must be a GitHub repo or URL");
+  const source = resolveGitHubPublishSource(rawRepo, rawCommit, rawRef);
+  if (!source) fail("--source-repo must be a GitHub repo or URL");
   const explicitRepo = options.sourceRepo?.trim();
   const url = explicitRepo
     ? explicitRepo.startsWith("http")
       ? explicitRepo
-      : `https://github.com/${repo}`
-    : inferred?.url || `https://github.com/${repo}`;
+      : source.url
+    : inferred?.url || source.url;
   return {
-    kind: "github" as const,
+    ...source,
     url,
-    repo,
-    ref: rawRef || rawCommit,
-    commit: rawCommit,
     path: rawPath || ".",
     importedAt: Date.now(),
   };

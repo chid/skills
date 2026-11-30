@@ -20,7 +20,14 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ComponentPropsWithRef,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { api } from "../../convex/_generated/api";
 import {
   emitPublicSearchSubmission,
@@ -67,6 +74,15 @@ const THEME_MODE_ITEMS = [
   { mode: "dark", label: "Dark theme", Icon: Moon },
 ] as const;
 const CLAWHUB_BRAND_MARK_SRC = "/logo-transparent.png";
+
+function subscribeToWindowScroll(onScroll: () => void) {
+  window.addEventListener("scroll", onScroll, { passive: true });
+  return () => window.removeEventListener("scroll", onScroll);
+}
+
+function isPageScrolled() {
+  return window.scrollY > 0;
+}
 
 function useAppleSearchShortcut() {
   const [isApple, setIsApple] = useState(true);
@@ -141,6 +157,7 @@ export default function Header() {
   const { theme, mode, setMode } = useThemeMode();
   const navigate = useNavigate();
   const location = useLocation();
+  const isScrolled = useSyncExternalStore(subscribeToWindowScroll, isPageScrolled, () => false);
 
   const avatar = me?.image ?? (me?.email ? gravatarUrl(me.email) : undefined);
   const rawHandle = me?.handle ?? me?.displayName ?? "user";
@@ -463,7 +480,7 @@ export default function Header() {
   };
 
   return (
-    <header className="navbar navbar-calm">
+    <header className="navbar navbar-calm" data-scrolled={isScrolled ? "true" : undefined}>
       <div className="navbar-inner">
         <div className="navbar-top">
           <div className="navbar-calm-start">
@@ -859,7 +876,8 @@ function HeaderNavTab({
   className,
   item,
   pathname,
-}: {
+  ...anchorProps
+}: Omit<ComponentPropsWithRef<"a">, "href" | "children"> & {
   className: string;
   item: HeaderNavItem;
   pathname: string;
@@ -869,6 +887,7 @@ function HeaderNavTab({
   if (item.href) {
     return (
       <a
+        {...anchorProps}
         href={item.href}
         className={className}
         data-status={isActiveByPrefix ? "active" : undefined}
@@ -880,6 +899,7 @@ function HeaderNavTab({
 
   return (
     <Link
+      {...anchorProps}
       to={item.to}
       className={className}
       search={(item.search ?? {}) as never}
@@ -1087,12 +1107,7 @@ function TypeaheadRowIcon({ item }: { item: TypeaheadItem }) {
     const label = presentationTitle(item.result.plugin.displayName, item.result.plugin.name);
     return (
       <span className="navbar-search-typeahead-icon" aria-hidden="true">
-        <MarketplaceIcon
-          kind="plugin"
-          label={label}
-          categorySlug={item.result.plugin.categories?.[0]}
-          size="xs"
-        />
+        <MarketplaceIcon kind="plugin" label={label} size="xs" />
       </span>
     );
   }

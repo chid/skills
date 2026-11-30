@@ -1,7 +1,8 @@
 /* @vitest-environment jsdom */
 
-import { fireEvent, render, screen, within } from "@testing-library/react";
-import type { ComponentType, ReactNode } from "react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { getFunctionName } from "convex/server";
+import type { AnchorHTMLAttributes, ComponentType } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildPublisherGroupTabOptions,
@@ -35,20 +36,37 @@ vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
 
-vi.mock("@tanstack/react-router", () => ({
-  createFileRoute: () => (config: { component?: unknown; head?: unknown; loader?: unknown }) => ({
-    __config: config,
-    useLoaderData: () => loaderDataMock(),
-    useParams: () => ({ handle: "nvidia" }),
-    useSearch: () => ({}),
-  }),
-  Link: ({ children, to, className }: { children: ReactNode; to?: string; className?: string }) => (
-    <a href={to ?? "/test"} className={className}>
-      {children}
-    </a>
-  ),
-  notFound: () => ({ notFound: true }),
-}));
+vi.mock("@tanstack/react-router", async () => {
+  const { forwardRef } = await import("react");
+  type LinkProps = AnchorHTMLAttributes<HTMLAnchorElement> & {
+    to?: string;
+    params?: Record<string, string>;
+    search?: Record<string, string | undefined>;
+  };
+  return {
+    createFileRoute: () => (config: { component?: unknown; head?: unknown; loader?: unknown }) => ({
+      __config: config,
+      useLoaderData: () => loaderDataMock(),
+      useParams: () => ({ handle: "nvidia" }),
+      useSearch: () => ({}),
+    }),
+    Link: forwardRef<HTMLAnchorElement, LinkProps>(function Link(
+      { to = "/test", params, search, ...props },
+      ref,
+    ) {
+      const pathname = to.replace(/\$(\w+)/g, (_, key: string) =>
+        encodeURIComponent(params?.[key] ?? ""),
+      );
+      const query = new URLSearchParams(
+        Object.entries(search ?? {}).filter(
+          (entry): entry is [string, string] => entry[1] !== undefined,
+        ),
+      ).toString();
+      return <a ref={ref} href={`${pathname}${query ? `?${query}` : ""}`} {...props} />;
+    }),
+    notFound: () => ({ notFound: true }),
+  };
+});
 
 async function loadRoute() {
   return (await import("../routes/user/$handle")).Route as unknown as {
@@ -119,10 +137,127 @@ describe("user profile route", () => {
 
     render(<Component />);
 
+    expect(
+      queryMock.mock.calls.find(
+        ([query]) => getFunctionName(query as never) === "publishers:listMine",
+      )?.[1],
+    ).toEqual("skip");
+
     const stats = screen.getByLabelText("Publisher stats");
     expect(within(stats).getByText("42")).toBeTruthy();
     expect(within(stats).getByText(/downloads/i)).toBeTruthy();
     expect(within(stats).queryByText("installs")).toBeNull();
+  });
+
+  it("shows member identities and official badges without exposing roles to visitors", async () => {
+    const fallback = queryMock.getMockImplementation();
+    queryMock.mockImplementation((query, args) => {
+      if (getFunctionName(query) === "publishers:listMembers") {
+        return {
+          publisher,
+          members: [
+            {
+              role: "owner",
+              user: {
+                _id: "users:owner",
+                handle: "owner",
+                displayName: "Org owner",
+                image: null,
+                official: true,
+              },
+            },
+            {
+              role: "admin",
+              user: {
+                _id: "users:admin",
+                handle: null,
+                displayName: null,
+                image: null,
+                official: false,
+              },
+            },
+          ],
+        };
+      }
+      return fallback?.(query, args);
+    });
+    const route = await loadRoute();
+    const Component = route.__config.component as ComponentType;
+    render(<Component />);
+
+    fireEvent(
+      screen.getByRole("button", { name: "Show 2 members" }),
+      new MouseEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: false }),
+    );
+    const menu = await screen.findByRole("menu", { name: "Show 2 members" });
+    expect(within(menu).getByText("Org owner")).toBeTruthy();
+    expect(within(menu).getByLabelText("Official")).toBeTruthy();
+    expect(within(menu).getByText("User")).toBeTruthy();
+    expect(within(menu).queryByText("owner", { exact: true })).toBeNull();
+    expect(within(menu).queryByText("admin", { exact: true })).toBeNull();
+    const items = within(menu).getAllByRole("menuitem");
+    expect(items.map((item) => item.getAttribute("href"))).toEqual(["/user/owner", "/user/nvidia"]);
+    expect(items.every((item) => item.getAttribute("data-slot") === "dropdown-menu-item")).toBe(
+      true,
+    );
+  });
+
+  it("moves keyboard focus through member links and restores the trigger on Escape", async () => {
+    const fallback = queryMock.getMockImplementation();
+    queryMock.mockImplementation((query, args) => {
+      if (getFunctionName(query) === "publishers:listMembers") {
+        return {
+          publisher,
+          members: ["Alpha", "Beta", "Gamma"].map((name) => ({
+            role: "publisher",
+            user: {
+              _id: `users:${name}`,
+              handle: name.toLowerCase(),
+              displayName: name,
+              image: null,
+              official: false,
+            },
+          })),
+        };
+      }
+      return fallback?.(query, args);
+    });
+    const route = await loadRoute();
+    const Component = route.__config.component as ComponentType;
+    render(<Component />);
+
+    const trigger = screen.getByRole("button", { name: "Show 3 members" });
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const menu = await screen.findByRole("menu", { name: "Show 3 members" });
+    const alpha = within(menu).getByRole("menuitem", { name: "Alpha" });
+    const beta = within(menu).getByRole("menuitem", { name: "Beta" });
+    const gamma = within(menu).getByRole("menuitem", { name: "Gamma" });
+    await waitFor(() => expect(document.activeElement).toBe(alpha));
+    fireEvent.keyDown(alpha, { key: "ArrowDown" });
+    await waitFor(() => expect(document.activeElement).toBe(beta));
+    fireEvent.keyDown(beta, { key: "End" });
+    await waitFor(() => expect(document.activeElement).toBe(gamma));
+    fireEvent.keyDown(gamma, { key: "Home" });
+    await waitFor(() => expect(document.activeElement).toBe(alpha));
+    fireEvent.keyDown(alpha, { key: "b" });
+    await waitFor(() => expect(document.activeElement).toBe(beta));
+    fireEvent.keyDown(beta, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+  });
+
+  it.each([undefined, null])("renders the profile while members are %s", async (members) => {
+    const fallback = queryMock.getMockImplementation();
+    queryMock.mockImplementation((query, args) =>
+      getFunctionName(query) === "publishers:listMembers" ? members : fallback?.(query, args),
+    );
+    const route = await loadRoute();
+    const Component = route.__config.component as ComponentType;
+    render(<Component />);
+
+    expect(screen.getByLabelText("Publisher profile")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Show .* members/ })).toBeNull();
   });
 
   it("renders profile actions menu with report option", async () => {
@@ -164,13 +299,13 @@ describe("user profile route", () => {
     authStatusMock.mockReturnValue({
       isAuthenticated: true,
       isLoading: false,
-      me: { handle: "nvidia" },
+      me: { _id: "users:owner" },
     });
-    queryMock.mockImplementation((_query, args: Record<string, unknown> | "skip") => {
+    queryMock.mockImplementation((query, args: Record<string, unknown> | "skip") => {
       if (args === "skip") return undefined;
       if ("publisherHandle" in args) return { publisher: personalPublisher, members: [] };
       if ("kind" in args) return null;
-      if (Object.keys(args).length === 0) {
+      if (getFunctionName(query) === "publishers:listMine") {
         return [{ publisher: { handle: "nvidia", kind: "user" }, role: "owner" }];
       }
       return personalPublisher;
@@ -182,6 +317,11 @@ describe("user profile route", () => {
     render(<Component />);
 
     const editProfile = screen.getByRole("link", { name: "Edit profile" });
+    expect(
+      queryMock.mock.calls.find(
+        ([query]) => getFunctionName(query as never) === "publishers:listMine",
+      )?.[1],
+    ).toEqual({ includePublishedItems: false });
     const add = screen.getByRole("link", { name: "Add" });
 
     expect(

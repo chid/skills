@@ -22,7 +22,6 @@ const mocks = vi.hoisted(() => ({
   signIn: vi.fn(),
   pending: vi.fn(),
   detail: vi.fn(),
-  readme: vi.fn(),
   file: vi.fn(),
   version: vi.fn(),
 }));
@@ -61,7 +60,6 @@ vi.mock("convex/react", async (importOriginal) => {
 vi.mock("../lib/packageApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/packageApi")>()),
   fetchPackageDetail: mocks.detail,
-  fetchPackageReadme: mocks.readme,
   fetchPackageFile: mocks.file,
   fetchPackageVersion: mocks.version,
 }));
@@ -129,7 +127,6 @@ beforeEach(() => {
   mocks.detail.mockResolvedValue({ package: null, owner: null });
   mocks.file.mockResolvedValue(null);
   mocks.version.mockResolvedValue(null);
-  mocks.readme.mockResolvedValue(null);
   mocks.pending.mockReturnValue(pending);
 });
 afterEach(() => {
@@ -337,17 +334,18 @@ describe.each(["plugin", "template"] as const)("canonical pending %s listing", (
           ? new Error("offline")
           : { ...pending, name: "brief", isAuditEmailRecipient: viewer === "submitter" },
       );
-      mocks.file.mockResolvedValue(
-        '---\n{"schemaVersion":1,"agent":{"id":"brief"}}\n---\n# Published instructions',
+      mocks.file.mockImplementation(async (_name: string, path: string) =>
+        path === "README.md"
+          ? "# Published instructions"
+          : '---\n{"schemaVersion":1,"agent":{"id":"brief"}}\n---\n# Published instructions',
       );
-      mocks.readme.mockResolvedValue("# Published instructions");
       mocks.version.mockResolvedValue({
         version: { version: "0.9.0", files: [], changelog: "Public changelog", createdAt: 1 },
       });
       render(<RouterProvider router={await listingRouter(kind)} />);
       expect(await screen.findByRole("heading", { name: "Public brief" })).toBeTruthy();
-      expect(screen.getByRole("heading", { name: "Published instructions" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: /copy.*install command/i })).toBeTruthy();
+      const publicInstructions = screen.getByText("Published instructions", { exact: true });
+      expect(publicInstructions).toBeTruthy();
       expect(screen.queryByText(pending.displayName)).toBeNull();
       expect(screen.queryByText(pending.summary)).toBeNull();
       expect(Boolean(screen.queryByText(auditEmailCopy, { exact: false }))).toBe(
@@ -356,26 +354,21 @@ describe.each(["plugin", "template"] as const)("canonical pending %s listing", (
       const notice = screen.queryByText("Version 1.2.0 is under review");
       if (viewer === "submitter" || viewer === "inspecting staff") {
         expect(notice).toBeTruthy();
-        const publisher = screen.getByRole("link", { name: "View Maker Studio profile" });
-        const tabs = screen.getByRole("tablist", {
-          name: kind === "plugin" ? "Plugin detail tabs" : "Template contents",
-        });
+        const main = document.querySelector(".catalog-detail__main")!;
+        expect(main.contains(notice)).toBe(true);
         expect(
-          publisher.compareDocumentPosition(notice!) & Node.DOCUMENT_POSITION_FOLLOWING,
+          notice!.compareDocumentPosition(publicInstructions) & Node.DOCUMENT_POSITION_FOLLOWING,
         ).toBeTruthy();
-        expect(
-          notice!.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING,
-        ).toBeTruthy();
-        expect(
-          notice!.closest(kind === "plugin" ? ".skill-hero-main" : ".template-detail-main"),
-        ).not.toBeNull();
       } else expect(notice).toBeNull();
-      for (const call of [
-        ...mocks.version.mock.calls,
-        ...mocks.readme.mock.calls,
-        ...mocks.file.mock.calls,
-      ]) {
+      const rail = within(screen.getByRole("complementary"));
+      const install = within(rail.getByRole("article", { name: "Install" }));
+      expect(install.getByRole("button", { name: `Copy ${kind} install command` })).toBeTruthy();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      for (const call of [...mocks.version.mock.calls, ...mocks.file.mock.calls]) {
         expect(call).toContain("0.9.0");
+      }
+      if (kind === "plugin") {
+        expect(mocks.file).toHaveBeenCalledWith("brief", "README.md", "0.9.0");
       }
     },
   );
@@ -468,7 +461,6 @@ describe.each(["plugin", "template"] as const)("canonical pending %s listing", (
     expect(screen.queryByRole("button", { name: /download|install|add|copy/i })).toBeNull();
     expect(screen.queryByRole("link", { name: /download|install|add/i })).toBeNull();
     expect(mocks.file).not.toHaveBeenCalled();
-    expect(mocks.readme).not.toHaveBeenCalled();
     expect(mocks.version).not.toHaveBeenCalled();
   });
 });

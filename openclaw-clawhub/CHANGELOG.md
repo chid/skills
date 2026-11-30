@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- Pagination: ignore callbacks and requests from previous audit tabs or catalog searches so stale pages cannot mix into the current results.
+
+- Navigation: restore keyboard focus and selection in publisher member menus and the header's More menu.
+
+- Plugin validation: hide native package-entry warnings on bundle plugins, including retained findings from older scans. Applicable findings and scan history remain available.
+
+- Scanner qualification: allow the fixed nonpublishing Template check from protected `next` after Test deploys that exact commit. Publication remains main-only, with no new credentials or selectable fixtures.
+
+- Scanner runtime: adopt the qualified ClawScan 0.4.0 source and released immutable image binding for host skills, whole plugins and Templates, preserving exact source and binary checks.
+
+- Version history: keep skill and plugin versions, dates, release tags, and download controls readable without overlapping on mobile.
+
+- Skill publishing: keep reusable-workflow tooling out of repository-root skills while preserving checkout cleanup.
+
+- Package publishing: exclude reusable-workflow tooling from local root packages while preserving checkout cleanup.
+
+- Scanner installation: pin test-tool dependencies and wheel hashes for each scanner so upstream package releases cannot silently change the qualified host environment.
+
+- CI: deploy the permanent Test environment from the `next` branch instead of `main`. A push to `next` deploys after CI passes for that commit; a manual dispatch deploys the exact current `next` commit. Merging to `main` no longer deploys Test.
+- Release: production deploys no longer require a Test deployment of the exact `main` commit. Test follows `next` and is not a production release gate.
+
+- Management: show Publisher abuse for unsupported view links instead of an empty page. Selected skill and plugin links keep their existing precedence.
+
 - Link previews: release the rendered image and renderer after PNG generation, including when rendering fails.
 
 - Browser tests: start the local preview on `PLAYWRIGHT_PORT` so custom-port runs probe the same server they launch.
@@ -30,6 +53,8 @@
 - Skill publishing: keep manually edited or cleared changelogs when an earlier preview finishes generating.
 
 - Fix Official directory pagination mixing older search results into a new search or ending a newer page's loading state early.
+
+- Publisher views: dashboard, Add, skill publishing, skill details and audits, and publisher profiles request membership summaries instead of full published inventories. Publishers with incomplete legacy counters keep the existing catalog fallback.
 
 ## 0.27.0 - 2026-11-17
 

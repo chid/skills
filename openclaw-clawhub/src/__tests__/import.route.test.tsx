@@ -1,7 +1,9 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { FunctionReturnType } from "convex/server";
 import { ConvexError } from "convex/values";
 import type { ReactNode } from "react";
 import { vi } from "vitest";
+import type { api } from "../../convex/_generated/api";
 import { ImportGitHub } from "../routes/import";
 
 vi.mock("@tanstack/react-router", () => ({
@@ -32,7 +34,9 @@ vi.mock("../lib/useAuthStatus", () => ({
   useAuthStatus: () => useAuthStatusMock(),
 }));
 
-function createRepoCandidate(name: string) {
+function createRepoCandidate(
+  name: string,
+): FunctionReturnType<typeof api.githubImport.listOwnedPublicGitHubRepos>["repos"][number] {
   const fullName = `octo/${name}`;
   return {
     owner: "octo",
@@ -41,6 +45,7 @@ function createRepoCandidate(name: string) {
     repoFullName: fullName,
     fullName,
     htmlUrl: `https://github.com/${fullName}`,
+    defaultBranch: null,
     candidatePath: "",
     skillPath: "SKILL.md",
     pushedAt: null,
@@ -49,6 +54,7 @@ function createRepoCandidate(name: string) {
     fork: false,
     archived: false,
     disabled: false,
+    visibility: "public",
     importable: true,
     unavailableReason: null,
   };
@@ -405,6 +411,35 @@ describe("Import route", () => {
     expect(Object.hasOwn(args, "categories")).toBe(false);
     expect(Object.hasOwn(args, "topics")).toBe(false);
     expect(Object.hasOwn(args, "icon")).toBe(false);
+  });
+
+  it("publishes committed topic chips as an ordered array", async () => {
+    useQueriesMock.mockImplementation((queries: Record<string, unknown>) =>
+      Object.fromEntries(
+        Object.keys(queries).map((key) => [
+          key,
+          { available: true, reason: "available", message: null, url: null },
+        ]),
+      ),
+    );
+    importSkill.mockResolvedValue({ slug: "taken-skill" });
+    render(<ImportGitHub />);
+    await screen.findByRole("checkbox");
+    fireEvent.click(screen.getByRole("button", { name: /review selected/i }));
+    await screen.findByDisplayValue("taken-skill");
+    const input = screen.getByLabelText("Topics");
+    for (const value of ["CI, CD", "GPU Development"]) {
+      fireEvent.change(input, { target: { value } });
+      fireEvent.keyDown(input, { key: "Enter" });
+    }
+    fireEvent.click(screen.getByLabelText(/I have the rights/i));
+    fireEvent.click(screen.getByRole("button", { name: /publish selected/i }));
+
+    await waitFor(() =>
+      expect(importSkill).toHaveBeenCalledWith(
+        expect.objectContaining({ topics: ["ci-cd", "gpu-development"] }),
+      ),
+    );
   });
 
   it("surfaces preview errors instead of staying in the loading state", async () => {

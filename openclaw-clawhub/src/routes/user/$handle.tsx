@@ -3,6 +3,7 @@ import { createFileRoute, Link, notFound, redirect } from "@tanstack/react-route
 import { normalizeCatalogTopic } from "clawhub-schema/catalogMetadata";
 import { ConvexHttpClient } from "convex/browser";
 import { usePaginatedQuery, useQuery } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import {
   ArrowRight,
   ArrowUpRight,
@@ -56,7 +57,6 @@ import { buildPublisherProfileHref, isLegacyPublisherProfileHandle } from "../..
 import type { PackageListItem } from "../../lib/packageApi";
 import { packageNameFromPublisherPluginRoute } from "../../lib/pluginRoutes";
 import type {
-  PublicPublisher,
   PublicPublisherCatalogDisplay,
   PublicPublisherCatalogItem,
   PublicPublisherProfileItem,
@@ -100,20 +100,6 @@ export const Route = createFileRoute("/user/$handle")({
   },
   component: PublisherProfile,
 });
-
-type PublisherMemberResult = {
-  publisher: PublicPublisher | null;
-  members: Array<{
-    role: "owner" | "admin" | "publisher";
-    user: {
-      _id: string;
-      handle: string | null;
-      displayName: string | null;
-      image: string | null;
-      official: boolean;
-    };
-  }>;
-};
 
 type ProfileCatalogTab = "skills" | "plugins" | "templates" | "stars";
 type ProfileCatalogSort = "downloads" | "recent" | "stars";
@@ -278,7 +264,9 @@ function PublisherProfileBio({ bio }: { bio: string }) {
   );
 }
 
-type PublisherMemberEntry = PublisherMemberResult["members"][number];
+type PublisherMemberEntry = NonNullable<
+  FunctionReturnType<typeof api.publishers.listMembers>
+>["members"][number];
 
 type PublisherStatCard = {
   key: string;
@@ -335,23 +323,27 @@ function PublisherProfileMemberMenuRow({
   const name = entry.user.displayName ?? entry.user.handle ?? "User";
 
   return (
-    <Link
-      to="/user/$handle"
-      params={{ handle: entry.user.handle ?? publisherHandle }}
-      className="publisher-profile-member-menu-row"
-    >
-      <MarketplaceIcon kind="user" label={name} imageUrl={entry.user.image} size="xs" />
-      <span
-        className={`publisher-profile-member-menu-copy${showRole ? "" : " publisher-profile-member-menu-copy-single"}`}
+    <DropdownMenuItem asChild>
+      <Link
+        to="/user/$handle"
+        params={{ handle: entry.user.handle ?? publisherHandle }}
+        className="publisher-profile-member-menu-row"
       >
-        <span className="publisher-profile-member-menu-name">
-          {name}
-          {entry.user.official ? <OfficialBadge /> : null}
+        <MarketplaceIcon kind="user" label={name} imageUrl={entry.user.image} size="xs" />
+        <span
+          className={`publisher-profile-member-menu-copy${showRole ? "" : " publisher-profile-member-menu-copy-single"}`}
+        >
+          <span className="publisher-profile-member-menu-name">
+            {name}
+            {entry.user.official ? <OfficialBadge /> : null}
+          </span>
+          {showRole ? (
+            <span className="publisher-profile-member-menu-role">{entry.role}</span>
+          ) : null}
         </span>
-        {showRole ? <span className="publisher-profile-member-menu-role">{entry.role}</span> : null}
-      </span>
-      <ArrowRight size={14} aria-hidden="true" className="publisher-profile-member-menu-arrow" />
-    </Link>
+        <ArrowRight size={14} aria-hidden="true" className="publisher-profile-member-menu-arrow" />
+      </Link>
+    </DropdownMenuItem>
   );
 }
 
@@ -403,13 +395,12 @@ function PublisherProfileMembers({
       >
         <div className="publisher-profile-members-menu-list">
           {members.map((entry) => (
-            <DropdownMenuItem key={`${entry.user._id}:${entry.role}`} asChild>
-              <PublisherProfileMemberMenuRow
-                entry={entry}
-                publisherHandle={publisherHandle}
-                showRole={showMemberRoles}
-              />
-            </DropdownMenuItem>
+            <PublisherProfileMemberMenuRow
+              key={`${entry.user._id}:${entry.role}`}
+              entry={entry}
+              publisherHandle={publisherHandle}
+              showRole={showMemberRoles}
+            />
           ))}
         </div>
       </DropdownMenuContent>
@@ -592,14 +583,11 @@ export function PublisherProfilePage({
     catalogTab === "skills" ? { handle, sort: apiSort, kind: "skill" } : "skip",
   ) as PublicPublisherCatalogDisplay | null | undefined;
 
-  const members = useQuery(api.publishers.listMembers, { publisherHandle: handle }) as
-    | PublisherMemberResult
-    | null
-    | undefined;
+  const members = useQuery(api.publishers.listMembers, { publisherHandle: handle });
 
   const myPublisherMemberships = useQuery(
     api.publishers.listMine,
-    isAuthenticated ? {} : "skip",
+    isAuthenticated ? { includePublishedItems: false } : "skip",
   ) as Array<{ publisher: { handle: string; kind: "user" | "org" }; role: string }> | undefined;
 
   const viewerCanSeeMemberRoles = useMemo(() => {
@@ -740,7 +728,7 @@ export function PublisherProfilePage({
                 </div>
               </div>
             </div>
-            <BrowseResultsSkeleton count={6} showColumnHead={false} variant="list" />
+            <BrowseResultsSkeleton count={6} />
           </div>
         </Container>
       </main>
@@ -962,7 +950,7 @@ export function PublisherProfilePage({
               aria-label="Publisher catalog"
             >
               {isLoadingCatalog ? (
-                <BrowseResultsSkeleton count={6} showColumnHead={false} variant="list" />
+                <BrowseResultsSkeleton count={6} />
               ) : catalogGroups.length > 1 ? (
                 <PublisherGroupedCatalog
                   groups={catalogGroups}

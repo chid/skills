@@ -8,11 +8,8 @@ import semver from "semver";
 import { toast } from "sonner";
 import { api } from "../../../convex/_generated/api";
 import { MAX_PUBLISH_FILE_BYTES, MAX_PUBLISH_TOTAL_BYTES } from "../../../convex/lib/publishLimits";
-import {
-  CatalogMetadataFields,
-  formatCatalogTopicsInput,
-  parseCatalogTopicsInput,
-} from "../../components/CatalogMetadataFields";
+import { CatalogMetadataFields } from "../../components/CatalogMetadataFields";
+import { getCatalogTopicLabels, hasCatalogTopicInput } from "../../components/CatalogTopicInput";
 import { EmptyState } from "../../components/EmptyState";
 import { Container } from "../../components/layout/Container";
 import {
@@ -46,7 +43,7 @@ import {
   filterIgnoredPackageFiles,
   normalizePackageUploadFiles,
 } from "../../lib/packageUpload";
-import { derivePluginPrefill, listPrefilledFields } from "../../lib/pluginPublishPrefill";
+import { derivePluginPrefill } from "../../lib/pluginPublishPrefill";
 import { buildPluginDetailHref, displayPluginPackageName } from "../../lib/pluginRoutes";
 import { buildReadmeAssetBaseUrl } from "../../lib/readmeAssetBaseUrl";
 import { expandFilesWithReport } from "../../lib/uploadFiles";
@@ -205,7 +202,7 @@ export function PublishPluginRoute() {
   const [version, setVersion] = useState(search.nextVersion ?? "0.1.0");
   const { changelog, editChangelog, invalidateChangelog, startChangelogPreview } =
     useChangelogPreview();
-  const [topics, setTopics] = useState("");
+  const [topics, setTopics] = useState<string[]>([]);
   const topicsTouchedRef = useRef(false);
   const [sourceRepo, setSourceRepo] = useState(search.sourceRepo ?? "");
   const [sourceCommit, setSourceCommit] = useState("");
@@ -216,7 +213,6 @@ export function PublishPluginRoute() {
   const [files, setFiles] = useState<File[]>([]);
   const [packageSourceKind, setPackageSourceKind] = useState<PackagePickSource | null>(null);
   const [ignoredPaths, setIgnoredPaths] = useState<string[]>([]);
-  const [detectedPrefillFields, setDetectedPrefillFields] = useState<string[]>([]);
   const [readmeAssetReport, setReadmeAssetReport] =
     useState<RelativeReadmeAssetReport>(EMPTY_README_ASSET_REPORT);
   const [codePluginFieldIssues, setCodePluginFieldIssues] = useState<string[]>([]);
@@ -240,10 +236,6 @@ export function PublishPluginRoute() {
   const normalizedPaths = useMemo(
     () => normalizePackageUploadFiles(files).map((entry) => entry.path),
     [files],
-  );
-  const normalizedPathSet = useMemo(
-    () => new Set(normalizedPaths.map((path) => path.toLowerCase())),
-    [normalizedPaths],
   );
   const oversizedFiles = useMemo(
     () => files.filter((file) => file.size > MAX_PUBLISH_FILE_BYTES),
@@ -388,7 +380,6 @@ export function PublishPluginRoute() {
     setSubmittedPlugin(null);
     setReadmeAssetReport(await scanReadmeRelativeAssets(filtered.files));
     const prefill = await derivePluginPrefill(normalized);
-    setDetectedPrefillFields(listPrefilledFields(prefill));
     setCodePluginFieldIssues(prefill.missingRequiredFields ?? []);
     if (prefill.family === "code-plugin") setFamily(prefill.family);
     if (prefill.name) setName(prefill.name);
@@ -403,7 +394,6 @@ export function PublishPluginRoute() {
     setFiles([]);
     setPackageSourceKind(null);
     setIgnoredPaths([]);
-    setDetectedPrefillFields([]);
     setCodePluginFieldIssues([]);
     invalidateChangelog();
     // Without this reset the README warning Badge keeps showing the previous
@@ -430,8 +420,13 @@ export function PublishPluginRoute() {
   useEffect(() => {
     if (!existing?.package) return;
     if (!topicsTouchedRef.current) {
-      const nextTopics = formatCatalogTopicsInput(existing.package.topics ?? []);
-      setTopics((current) => (current === nextTopics ? current : nextTopics));
+      const nextTopics = existing.package.topics ?? [];
+      setTopics((current) =>
+        current.length === nextTopics.length &&
+        current.every((topic, index) => topic === nextTopics[index])
+          ? current
+          : nextTopics,
+      );
     }
   }, [existing]);
 
@@ -572,10 +567,8 @@ export function PublishPluginRoute() {
           files={files}
           totalBytes={totalBytes}
           normalizedPaths={normalizedPaths}
-          normalizedPathSet={normalizedPathSet}
           selectedSourceKind={packageSourceKind}
           ignoredPaths={ignoredPaths}
-          detectedPrefillFields={detectedPrefillFields}
           family={family}
           validationError={validationError}
           codePluginFieldIssues={codePluginFieldIssues}
@@ -938,8 +931,8 @@ export function PublishPluginRoute() {
                             family,
                             version: version.trim(),
                             changelog: changelog.trim(),
-                            ...(topics.trim() || topicsTouchedRef.current
-                              ? { topics: parseCatalogTopicsInput(topics) }
+                            ...(hasCatalogTopicInput(topics) || topicsTouchedRef.current
+                              ? { topics: getCatalogTopicLabels(topics) }
                               : {}),
                             ...(sourceRepo.trim() && sourceCommit.trim()
                               ? {

@@ -2,11 +2,17 @@
 
 ## Unreleased
 
+- Document per-skill Codex and Claude installations with the native installer, preserving existing skill directories and skipping existing entries.
+
+- Omit delivered filenames from Beam snapshots. File placeholders show the size when available.
+
 - Reduce Autoreview prompt framing overhead without dropping evidence or changing review limits. Preserve exact prompt bytes across text input and Amp files, avoid growth in raw or JSON-encoded requests, and prefer complete plans within the requested pass count.
 
 - Fail Linux Codex preflight when the selected installation cannot re-execute inside the read-only tool sandbox, preventing a review with broken tool access without broadening filesystem permissions. Thanks @vrknetha. (#395)
 
 - Update the development YAML parser to PyYAML 6.0.4 while preserving the Python 3.10 installed-helper floor.
+
+- Run existing Beam publishing commands and hooks through a compatible installed native Beam executable, preserving their source IDs, receipts and journal.
 
 - Reject unsupported `none` and `minimal` reasoning efforts for explicitly selected GPT-6.2 Sol/Astra before preparing review evidence; keep the default model and access-only retry policy unchanged. Thanks @coygeek. (#396)
 - Accept ordinary-path findings with shape-valid extra source attribution by clearing that attribution, while retaining strict mixed-source provenance validation and the raw provider report. Thanks @kesslerio. (#377, #387)

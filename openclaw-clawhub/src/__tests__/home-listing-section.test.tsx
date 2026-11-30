@@ -2,6 +2,7 @@
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { PackageListItem } from "../lib/packageApi";
 
 const navigateMock = vi.fn();
 const convexQueryMock = vi.fn();
@@ -74,12 +75,14 @@ const featuredPlugin = {
 
 function initialPluginListing({
   items = [featuredPlugin],
+  tab = "featured",
 }: {
-  items?: (typeof featuredPlugin)[];
+  items?: PackageListItem[];
+  tab?: "featured" | "official";
 } = {}) {
   return {
     kind: "plugins" as const,
-    tab: "featured" as const,
+    tab,
     categorySlugs: [] as [],
     fetchLimit: 20 as const,
     items,
@@ -147,6 +150,68 @@ describe("HomeListingSection", () => {
       ],
       nextCursor: null,
     });
+  });
+
+  it("labels a featured publisher fallback, preserves plugin artwork, and stops after errors", () => {
+    const plugin = {
+      ...featuredPlugin,
+      name: "@demo/demo-plugin",
+      ownerHandle: "demo",
+      ownerImage: "https://example.com/publisher-logo.png",
+      ownerOfficial: true,
+      featuredAt: 100,
+      channel: "official" as const,
+      isOfficial: true,
+    };
+    const listing = (icon: string | null) => (
+      <HomeListingSection initialListing={initialPluginListing({ items: [{ ...plugin, icon }] })} />
+    );
+
+    const { unmount } = render(listing(null));
+    const missing = screen.getByRole("link", { name: /Demo Plugin/ });
+    expect(missing.getAttribute("href")).toBe("/demo/plugins/demo-plugin");
+    expect(missing.querySelector("img")?.getAttribute("src")).toBe(plugin.ownerImage);
+    expect(screen.getByTitle("Official publisher logo: @demo")).toBeTruthy();
+    unmount();
+
+    render(listing(plugin.icon));
+    const branded = screen.getByRole("link", { name: /Demo Plugin/ });
+    const image = branded.querySelector(".marketplace-icon-image");
+    expect(image?.getAttribute("src")).toBe(plugin.icon);
+    expect(image).not.toBeNull();
+    expect(screen.queryByTitle("Official publisher logo: @demo")).toBeNull();
+    fireEvent.error(image!);
+    const publisherImage = branded.querySelector("img");
+    expect(publisherImage?.getAttribute("src")).toBe(plugin.ownerImage);
+    fireEvent.error(publisherImage!);
+    expect(screen.queryByTitle("Official publisher logo: @demo")).toBeNull();
+    expect(branded.querySelector(".marketplace-icon-glyph.lucide-plug")).toBeTruthy();
+    expect(branded.querySelector(".marketplace-icon-image")).toBeNull();
+  });
+
+  it.each([
+    ["not curated", { featuredAt: undefined }, "featured"],
+    ["unofficial publisher", { ownerOfficial: false }, "featured"],
+    ["missing publisher identity", { ownerHandle: null }, "featured"],
+    ["missing logo", { ownerImage: null }, "featured"],
+    ["untrusted URL scheme", { ownerImage: "http://example.com/logo.png" }, "featured"],
+    ["non-featured tab", {}, "official"],
+  ] as const)("keeps the plug for %s", (_reason, overrides, tab) => {
+    const plugin = {
+      ...featuredPlugin,
+      icon: null,
+      ownerHandle: "demo",
+      ownerImage: "https://example.com/publisher-logo.png",
+      ownerOfficial: true,
+      featuredAt: 100,
+      channel: "official" as const,
+      isOfficial: true,
+      ...overrides,
+    };
+    render(<HomeListingSection initialListing={initialPluginListing({ items: [plugin], tab })} />);
+    const row = screen.getByRole("link", { name: /Demo Plugin/ });
+    expect(row.querySelector(".marketplace-icon-glyph.lucide-plug")).toBeTruthy();
+    expect(row.querySelector("img")).toBeNull();
   });
 
   it("renders kind and its tabs on the left, secondary controls on the right, and only lists", async () => {
@@ -343,7 +408,6 @@ describe("HomeListingSection", () => {
     );
     const loadingResults = screen.getByRole("status", { name: "Loading results" });
     expect(loadingResults.querySelector(".browse-results-skeleton-icon")).toBeNull();
-    expect(loadingResults.querySelector(".browse-list-head-icon-spacer")).toBeNull();
     expect(loadingResults.querySelectorAll(".skill-listing-row")).toHaveLength(6);
   });
 
@@ -587,14 +651,13 @@ describe("HomeListingSection", () => {
     expect(featuredRow?.textContent).not.toContain("120");
     expect(featuredRow?.classList.contains("has-no-stats")).toBe(true);
     expect(document.querySelector(".home-v2-listing-row-stats")).toBeNull();
-    expect(document.querySelector(".home-v2-listing-head")?.textContent).toBe("Plugin");
     expect(screen.queryByText("Downloads")).toBeNull();
 
     fireEvent.click(screen.getByRole("tab", { name: "Official" }));
-    await waitFor(() =>
-      expect(document.querySelector(".home-v2-listing-row-stats")?.textContent).toBe("120"),
-    );
-    expect(document.querySelector(".home-v2-listing-head")?.textContent).toBe("PluginDownloads");
+    const downloads = await screen.findByTitle("Downloads");
+    expect(downloads.textContent).toBe("Downloads: 120");
+    expect(downloads.querySelector(".lucide-download")).not.toBeNull();
+    expect(screen.queryByText("Downloads", { exact: true })).toBeNull();
     expect(document.querySelector(".home-v2-listing-row")?.classList.contains("has-no-stats")).toBe(
       false,
     );
@@ -612,33 +675,32 @@ describe("HomeListingSection", () => {
     expect(convexQueryMock).toHaveBeenCalledWith("featuredSkills:listPublic", expect.anything());
     expect(document.querySelector(".skill-listing-row")?.textContent).not.toContain("340");
     expect(document.querySelector(".home-v2-listing-row-stats")).toBeNull();
-    expect(document.querySelector(".skill-listing-head")?.textContent).toBe("Skill");
-    expect(screen.queryByLabelText("Downloads")).toBeNull();
+    expect(screen.queryByTitle("Downloads")).toBeNull();
 
     fireEvent.click(screen.getByRole("tab", { name: "New" }));
-    await waitFor(() => expect(screen.getByLabelText("Downloads").textContent).toBe("340"));
-    expect(document.querySelector(".skill-listing-head")?.textContent).toBe("SkillDownloads");
+    const downloads = await screen.findByTitle("Downloads");
+    expect(downloads.textContent).toBe("Downloads: 340");
+    expect(downloads.querySelector(".lucide-download")).not.toBeNull();
+    expect(screen.queryByText("Downloads", { exact: true })).toBeNull();
   });
 
-  it("keeps the Featured loading placeholders free of a Downloads column", () => {
+  it("shows metric placeholders only on tabs with downloads, without a header", () => {
     fetchPluginCatalogMock.mockReturnValue(new Promise(() => {}));
     convexQueryMock.mockReturnValue(new Promise(() => {}));
 
     render(<HomeListingSection />);
     const pluginLoading = screen.getByRole("status", { name: "Loading results" });
-    expect(pluginLoading.querySelector(".browse-list-head-stat")).toBeNull();
+    expect(pluginLoading.children).toHaveLength(1);
     expect(pluginLoading.querySelector(".skill-list-item-meta")).toBeNull();
 
     fireEvent.click(screen.getByRole("tab", { name: "Official" }));
-    expect(
-      screen
-        .getByRole("status", { name: "Loading results" })
-        .querySelector(".browse-list-head-stat")?.textContent,
-    ).toBe("Downloads");
+    const officialLoading = screen.getByRole("status", { name: "Loading results" });
+    expect(officialLoading.children).toHaveLength(1);
+    expect(officialLoading.querySelector(".skill-list-item-meta")).not.toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Skills" }));
     const skillLoading = screen.getByRole("status", { name: "Loading results" });
-    expect(skillLoading.querySelector(".skill-listing-head")?.textContent).toBe("Skill");
+    expect(skillLoading.children).toHaveLength(6);
     expect(skillLoading.querySelector(".skill-listing-row")?.children).toHaveLength(1);
   });
 
@@ -657,7 +719,7 @@ describe("HomeListingSection", () => {
         }}
       />,
     );
-    expect(document.querySelector(".home-v2-listing-row")?.textContent).toContain("7");
+    expect(screen.getByTitle("24-hour downloads").textContent).toBe("24-hour downloads: 7");
     expect(document.querySelector(".home-v2-listing-row")?.textContent).not.toContain("120");
   });
 

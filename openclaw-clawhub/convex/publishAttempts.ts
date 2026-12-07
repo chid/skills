@@ -60,6 +60,18 @@ const workerCheckResultValidator = v.object({
 
 const workerLlmAnalysisValidator = llmAnalysisValidator;
 
+// A ClawScan failure that is a property of the upload and the pinned limits
+// (for example evidence over the judge's input limit). Retrying the same bytes
+// cannot succeed, so the attempt fails once instead of spending retries.
+const nonRetryableClawScanFailureValidator = v.object({
+  nonRetryable: v.literal(true),
+  code: v.union(
+    v.literal("input_too_large"),
+    v.literal("staged_synthesis_too_large"),
+    v.literal("staged_delivery_not_allowed"),
+  ),
+});
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -628,6 +640,7 @@ function buildPackageAttemptScanContext(
     package: withoutUndefined({ family }),
     release: withoutUndefined({
       pluginManifestSummary: packageInsertArgs.pluginManifestSummary,
+      bundleManifestFormat: packageInsertArgs.bundleManifestFormat,
       verification: packageInsertArgs.verification,
       artifactKind: packageInsertArgs.artifactKind,
       npmIntegrity: packageInsertArgs.npmIntegrity,
@@ -712,6 +725,7 @@ export const completePendingPublishAttemptChecksInternal = internalMutation({
     clawscanAnalysis: v.optional(workerLlmAnalysisValidator),
     aigAnalysis: v.optional(aigAnalysisValidator),
     skillSpectorAnalysis: v.optional(skillSpectorAnalysisValidator),
+    clawscanFailure: v.optional(nonRetryableClawScanFailureValidator),
   },
   handler: async (ctx, args) => {
     const attempt = await ctx.db.get(args.attemptId);
@@ -858,9 +872,19 @@ export const completePendingPublishAttemptChecksInternal = internalMutation({
 
     if (args.trufflehog.status === "failed" || args.clawscan.status === "failed") {
       const checkFailureCount = previousScannerFailureCount(attempt) + 1;
-      const terminal = checkFailureCount >= MAX_CONSECUTIVE_SCANNER_FAILURES;
-      // Operator recovery retains the count: a fourth failure is not another notice.
-      if (checkFailureCount === MAX_CONSECUTIVE_SCANNER_FAILURES) {
+      // Only a ClawScan failure with a clean TruffleHog can be non-retryable;
+      // other scanner failures keep the bounded automatic retries.
+      const nonRetryable =
+        args.clawscan.status === "failed" &&
+        args.trufflehog.status !== "failed" &&
+        args.clawscanFailure?.nonRetryable === true;
+      const terminal = nonRetryable || checkFailureCount >= MAX_CONSECUTIVE_SCANNER_FAILURES;
+      // Operator recovery retains the count: a fourth failure is not another
+      // notice, and a non-retryable failure notifies once on first terminal.
+      if (
+        checkFailureCount === MAX_CONSECUTIVE_SCANNER_FAILURES ||
+        (nonRetryable && checkFailureCount < MAX_CONSECUTIVE_SCANNER_FAILURES && !attempt.failedAt)
+      ) {
         await scheduleTemplateCheckFailureEmail(ctx, attempt, "scan_failed");
       }
       await ctx.db.patch(attempt._id, {
@@ -1708,10 +1732,18 @@ export const backoffFailedPrePublicationHandoffInternal = internalMutation({
   },
 });
 
+const CLEANUP_UNCONFIRMED_RETRY_ERROR =
+  "ClawScan container cleanup was unconfirmed; retrying on another worker.";
+const CLEANUP_UNCONFIRMED_TERMINAL_ERROR =
+  "ClawScan did not finish in its Docker sandbox and container cleanup could not be confirmed on repeated workers. Publication checks stopped; an operator must review before retrying.";
+
 // A worker that cannot confirm ClawScan container cleanup keeps custody of its
 // workspace and stops claiming, but must not hold the attempt for the whole
 // lease: release the exact claim into the retry backoff and dispatch a fresh
-// worker. This is operational, so it does not count as a scanner failure.
+// worker. The worker's custody stop is unchanged; this only bounds the attempt.
+// Every non-normal native exit (scanner failure, native timeout) ends in this
+// release, so it shares the consecutive scanner-failure budget. Without that, a
+// deterministic failure was redispatched forever and stopped a runner each time.
 export const releasePrePublicationChecksClaimInternal = internalMutation({
   args: {
     attemptId: v.id("publishAttempts"),
@@ -1728,17 +1760,44 @@ export const releasePrePublicationChecksClaimInternal = internalMutation({
     ) {
       return { released: false };
     }
+    const checkFailureCount = previousScannerFailureCount(attempt) + 1;
+    if (checkFailureCount >= MAX_CONSECUTIVE_SCANNER_FAILURES) {
+      // Operator recovery retains the count: a fourth failure is not another notice.
+      if (checkFailureCount === MAX_CONSECUTIVE_SCANNER_FAILURES) {
+        await scheduleTemplateCheckFailureEmail(ctx, attempt, "scan_failed");
+      }
+      // Operational failure, never a policy verdict: no blocked state or findings.
+      await ctx.db.patch(attempt._id, {
+        status: "failed",
+        checks: {
+          ...attempt.checks,
+          clawscan: {
+            status: "failed",
+            summary: CLEANUP_UNCONFIRMED_TERMINAL_ERROR,
+            checkedAt: now,
+          },
+        },
+        checkClaimId: undefined,
+        checkClaimedAt: undefined,
+        checkClaimExpiresAt: undefined,
+        checkClaimLastError: CLEANUP_UNCONFIRMED_TERMINAL_ERROR,
+        checkFailureCount,
+        failedAt: now,
+        updatedAt: now,
+      });
+      return { released: true, terminal: true };
+    }
     await ctx.db.patch(attempt._id, {
       checkClaimExpiresAt: Math.min(
         attempt.checkClaimExpiresAt ?? now,
         now + CHECK_RETRY_BACKOFF_MS,
       ),
-      checkClaimLastError:
-        "ClawScan container cleanup was unconfirmed; retrying on another worker.",
+      checkClaimLastError: CLEANUP_UNCONFIRMED_RETRY_ERROR,
+      checkFailureCount,
       updatedAt: now,
     });
     await requestPublishAttemptDispatch(ctx, attempt._id, CHECK_RETRY_BACKOFF_MS);
-    return { released: true };
+    return { released: true, terminal: false };
   },
 });
 
@@ -1918,6 +1977,7 @@ export const completePrePublicationChecks: ReturnType<typeof action> = action({
     clawscanAnalysis: v.optional(workerLlmAnalysisValidator),
     aigAnalysis: v.optional(aigAnalysisValidator),
     skillSpectorAnalysis: v.optional(skillSpectorAnalysisValidator),
+    clawscanFailure: v.optional(nonRetryableClawScanFailureValidator),
   },
   handler: async (ctx, args): Promise<unknown> => {
     assertWorkerToken(args.token);
@@ -1932,6 +1992,7 @@ export const completePrePublicationChecks: ReturnType<typeof action> = action({
         clawscanAnalysis: args.clawscanAnalysis,
         aigAnalysis: args.aigAnalysis,
         skillSpectorAnalysis: args.skillSpectorAnalysis,
+        ...(args.clawscanFailure ? { clawscanFailure: args.clawscanFailure } : {}),
       },
     )) as {
       attemptId: Id<"publishAttempts">;

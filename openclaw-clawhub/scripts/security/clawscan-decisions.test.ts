@@ -401,6 +401,92 @@ async function completedSkillFixture(verdict = "benign") {
   return artifact;
 }
 
+function analyzerStatus(analyzer_id: string, status: string, planned_work: number) {
+  return {
+    analyzer_id,
+    status,
+    planned_work,
+    completed: planned_work,
+    partial: 0,
+    skipped: 0,
+    failed: 0,
+    unaccounted: 0,
+  };
+}
+
+// Synthetic report in the shape SkillSpector 2.13.7 emits when SKILL.md mentions
+// a file-like reference (for example a backticked domain) that is not uploaded.
+async function referenceCaveatFixture(verdict = "benign") {
+  const artifact = await completedSkillFixture(verdict);
+  const raw = artifact.scanners.skillspector.raw;
+  raw.components = [
+    { path: "SKILL.md", type: "markdown" },
+    { path: "scripts/run.py", type: "python" },
+    { path: "assets/logo.png", type: "binary" },
+  ];
+  raw.issues = [
+    { id: "fixture-finding-1", severity: "MEDIUM", description: "Controlled finding" },
+    { id: "fixture-finding-2", severity: "LOW", description: "Controlled finding" },
+  ];
+  const missingReference = (start_line: number, path: string) => ({
+    outcome: "partial",
+    phase: "reference_resolution",
+    reason_code: "reference_missing",
+    message: "Referenced file was not present in the artifact.",
+    path,
+    start_line,
+    end_line: start_line,
+    fatal: false,
+  });
+  raw.analysis_completeness = {
+    execution_successful: true,
+    is_complete: true,
+    status: "complete_with_caveats",
+    total_components: 2,
+    scanned_components: 2,
+    fully_inspected_files: 2,
+    partially_inspected_files: 0,
+    entirely_uninspected_files: 0,
+    coverage_percent: 100,
+    findings_before_filtering: 3,
+    findings_after_filtering: 2,
+    ledger_exceptions: [missingReference(12, "SKILL.md"), missingReference(30, "SKILL.md")],
+    scope_exclusions: [
+      {
+        outcome: "out_of_scope",
+        phase: "static",
+        reason_code: "binary_content",
+        message: "Binary content is outside static analysis scope.",
+        path: "assets/logo.png",
+        start_line: null,
+        end_line: null,
+        fatal: false,
+        analyzers: ["behavioral_ast"],
+      },
+    ],
+    analyzer_statuses: [
+      analyzerStatus("artifact_integrity", "completed", 3),
+      analyzerStatus("behavioral_ast", "completed", 1),
+      analyzerStatus("bundled_execution_surface", "not_applicable", 0),
+      analyzerStatus("semantic_developer_intent", "completed", 2),
+    ],
+    references: [
+      {
+        source_path: "SKILL.md",
+        line: 12,
+        column: 3,
+        evidence: "`docs.example.invalid`",
+        status: "missing",
+        disposition: "caveat",
+        reference_kind: "inline_code",
+      },
+    ],
+    limitations: [],
+    dependency_inspection: { status: "not_applicable" },
+  };
+  return artifact;
+}
+
 describe("Scanner-report-only Codex publication consumer", () => {
   it.each([false, true, "absent"] as const)(
     "passes only backend-verified publisher trust into both native judge lanes (trusted=%s)",
@@ -486,6 +572,118 @@ describe("Scanner-report-only Codex publication consumer", () => {
       ).toEqual(scanner.raw);
     },
   );
+
+  it.each(["benign", "suspicious", "malicious"])(
+    "preserves %s verdict and native complete-with-caveats findings on both worker paths",
+    async (verdict) => {
+      const artifact = await referenceCaveatFixture(verdict);
+      const raw = artifact.scanners.skillspector.raw;
+      const before = structuredClone(raw);
+      for (const rescan of [false, true]) {
+        const result = await runFixture(artifact, "skillVersion", false, rescan);
+        expect(result.analysis?.verdict).toBe(verdict);
+        if (!rescan)
+          expect(result.check.status).toBe(verdict === "malicious" ? "blocked" : "clean");
+      }
+      expect(
+        JSON.parse(validateClawScanArtifactForClawHubProfile(artifact).scannerReportsJson)
+          .skillspector,
+      ).toEqual(before);
+    },
+  );
+
+  it.each([
+    ["missing ledger", { ledger_exceptions: undefined }],
+    ["empty ledger", { ledger_exceptions: [] }],
+    ["unknown reason", { ledger_exceptions: [{ reason_code: "other", fatal: false }] }],
+    [
+      "mixed reasons",
+      {
+        ledger_exceptions: [
+          { reason_code: "reference_missing", fatal: false },
+          { reason_code: "read_error", fatal: false },
+        ],
+      },
+    ],
+    ["fatal exception", { ledger_exceptions: [{ reason_code: "reference_missing", fatal: true }] }],
+    ["missing limitations", { limitations: undefined }],
+    ["analyzer limitation", { limitations: ["fixture limitation"] }],
+    ["partially inspected file", { fully_inspected_files: 1, partially_inspected_files: 1 }],
+    ["entirely uninspected file", { fully_inspected_files: 1, entirely_uninspected_files: 1 }],
+    ["unscanned component", { scanned_components: 0 }],
+    ["incomplete coverage", { coverage_percent: 99 }],
+    ["unknown status", { status: "completed_with_caveats" }],
+    ["not complete", { is_complete: false }],
+    ["unsuccessful accounting", { execution_successful: false }],
+    ["partial status", { status: "partial" }],
+    ["aliased completeness flag", { isComplete: false }],
+    [
+      "zero components",
+      {
+        total_components: 0,
+        scanned_components: 0,
+        fully_inspected_files: 0,
+        coverage_percent: 100,
+      },
+    ],
+    ["missing analyzer accounting", { analyzer_statuses: undefined }],
+    ["empty analyzer accounting", { analyzer_statuses: [] }],
+    [
+      "no analyzer that completed work",
+      { analyzer_statuses: [analyzerStatus("bundled_execution_surface", "not_applicable", 0)] },
+    ],
+    ["fatal scope exclusion", { scope_exclusions: [{ outcome: "out_of_scope", fatal: true }] }],
+    ["unclassified scope exclusion", { scope_exclusions: [{ outcome: "failed", fatal: false }] }],
+  ] as const)("rejects a complete-with-caveats findings exit with %s", async (_, fields) => {
+    const artifact = await referenceCaveatFixture();
+    Object.assign(artifact.scanners.skillspector.raw.analysis_completeness, fields);
+    expect(() => validateClawScanArtifactForClawHubProfile(artifact)).toThrow(
+      "skillspector did not complete with execution provenance",
+    );
+  });
+
+  it.each([
+    ["failed analyzer", { status: "failed", completed: 0, failed: 1 }],
+    ["degraded analyzer", { status: "degraded" }],
+    ["partially completed analyzer", { completed: 0, partial: 1 }],
+    ["skipped analyzer work", { completed: 0, skipped: 1 }],
+    ["unaccounted analyzer work", { completed: 0, unaccounted: 1 }],
+    ["analyzer missing planned work", { planned_work: 1, completed: 0 }],
+    ["analyzer missing a counter", { unaccounted: undefined }],
+    ["not-applicable analyzer with planned work", { status: "not_applicable" }],
+  ] as const)("rejects a complete-with-caveats findings exit with %s", async (_, fields) => {
+    const artifact = await referenceCaveatFixture();
+    const statuses = artifact.scanners.skillspector.raw.analysis_completeness.analyzer_statuses;
+    Object.assign(statuses[1], fields);
+    expect(() => validateClawScanArtifactForClawHubProfile(artifact)).toThrow(
+      "skillspector did not complete with execution provenance",
+    );
+  });
+
+  type ScannerMutation = (scanner: Record<string, any>) => void;
+  it.each<[string, ScannerMutation]>([
+    ["absent component inventory", (scanner) => void delete scanner.raw.components],
+    ["short component inventory", (scanner) => void scanner.raw.components.splice(1)],
+    ["crash exit", (scanner) => void (scanner.exitCode = 2)],
+    ["unrecognized process error", (scanner) => void (scanner.error = "scanner crashed")],
+    ["no findings", (scanner) => void (scanner.raw.issues = [])],
+    ["unsuccessful report", (scanner) => void (scanner.raw.execution_successful = false)],
+  ])("rejects a complete-with-caveats findings exit with %s", async (_, mutate) => {
+    const artifact = await referenceCaveatFixture();
+    mutate(artifact.scanners.skillspector);
+    expect(() => validateClawScanArtifactForClawHubProfile(artifact)).toThrow(
+      "skillspector did not complete with execution provenance",
+    );
+    expect((await runFixture(artifact, "skillVersion")).check.status).toBe("failed");
+  });
+
+  it("admits caveats without classified scope exclusions", async () => {
+    const artifact = await referenceCaveatFixture();
+    const raw = artifact.scanners.skillspector.raw;
+    raw.components.pop();
+    delete raw.analysis_completeness.scope_exclusions;
+    expect(validateClawScanArtifactForClawHubProfile(artifact).llmAnalysis.verdict).toBe("benign");
+  });
 
   it.each([
     "crash exit",
@@ -1147,5 +1345,177 @@ describe("Template-only native MCP consumer", () => {
         ),
       ).rejects.toBeInstanceOf(dockerCleanup.ClawScanContainerCleanupError);
     }
+  });
+});
+
+describe("ClawScan judge delivery", () => {
+  function stagedReview(chunks: number[][], status = "completed") {
+    const manifest = chunks.flatMap((refs, chunk) =>
+      refs.map((index) => ({
+        ref: `skillspector:issues#${index}`,
+        sha256: createHash("sha256").update(String(index)).digest("hex"),
+        chunk: chunk + 1,
+      })),
+    );
+    return {
+      manifestSha256: createHash("sha256").update(JSON.stringify(manifest)).digest("hex"),
+      items: manifest.length,
+      manifest,
+      chunks: chunks.map((refs, index) => ({
+        index: index + 1,
+        items: refs.length,
+        status,
+        attempts: 1,
+        attemptResults: [{ commandStarted: true, status, error: "", result: {}, durationMs: 5 }],
+      })),
+    };
+  }
+  async function stagedSkillFixture(review = stagedReview([[0], [1]])) {
+    const artifact = await completedSkillFixture("suspicious");
+    artifact.judge.input = { delivery: "staged", chars: 400_000, estimatedTokens: 150_000 };
+    artifact.judge.review = review;
+    return artifact;
+  }
+
+  it("keeps accepting single-prompt runs with or without an input record", async () => {
+    const artifact = await completedSkillFixture("suspicious");
+    expect((await runFixture(artifact, "skillVersion")).analysis?.verdict).toBe("suspicious");
+    artifact.judge.input = { delivery: "single", chars: 1000, estimatedTokens: 400 };
+    expect((await runFixture(artifact, "skillVersion")).analysis?.verdict).toBe("suspicious");
+    artifact.judge.input = { delivery: "chunked" };
+    expect(() => validateDecisionsRun(artifact, ["skillspector", "aig"])).toThrow(
+      "delivery record was invalid",
+    );
+  });
+
+  it("rejects a staged verdict unless ClawHub enables staged delivery, without retrying it", async () => {
+    const artifact = await stagedSkillFixture();
+    const result = await runFixture(artifact, "skillVersion");
+    expect(result.check.status).toBe("failed");
+    expect(result.analysis).toBeUndefined();
+    expect("nonRetryable" in result ? result.nonRetryable : undefined).toBe(
+      "staged_delivery_not_allowed",
+    );
+    expect(() => validateDecisionsRun(artifact, ["skillspector", "aig"])).toThrow(
+      "staged judge delivery is not enabled",
+    );
+  });
+
+  it("accepts a consistent staged verdict when enabled and counts its review calls", async () => {
+    vi.stubEnv("CLAWHUB_CLAWSCAN_ALLOW_STAGED_JUDGE", "true");
+    const artifact = await stagedSkillFixture();
+    expect((await runFixture(artifact, "skillVersion")).analysis?.verdict).toBe("suspicious");
+    // Two review calls plus the verdict call.
+    expect(clawScanExposure(artifact).judgeInvocations).toBe(3);
+  });
+
+  it.each([
+    [
+      "an item outside every chunk",
+      () => {
+        const review = stagedReview([[0], [1]]);
+        review.manifest[1]!.chunk = 3;
+        review.manifestSha256 = createHash("sha256")
+          .update(JSON.stringify(review.manifest))
+          .digest("hex");
+        return review;
+      },
+    ],
+    [
+      "a chunk count that disagrees",
+      () => {
+        const review = stagedReview([[0], [1]]);
+        review.chunks[0]!.items = 2;
+        return review;
+      },
+    ],
+    ["an incomplete chunk", () => stagedReview([[0], [1]], "failed")],
+    [
+      "a manifest digest that does not match",
+      () => ({ ...stagedReview([[0], [1]]), manifestSha256: "0".repeat(64) }),
+    ],
+    ["more than eight chunks", () => stagedReview([[0], [1], [2], [3], [4], [5], [6], [7], [8]])],
+  ])("rejects a staged verdict with %s", async (_label, review) => {
+    vi.stubEnv("CLAWHUB_CLAWSCAN_ALLOW_STAGED_JUDGE", "true");
+    const artifact = await stagedSkillFixture(review());
+    expect(() => validateDecisionsRun(artifact, ["skillspector", "aig"])).toThrow(
+      /staged judge (review|manifest)/,
+    );
+    expect((await runFixture(artifact, "skillVersion")).check.status).toBe("failed");
+  });
+
+  async function typedFailureFixture(errorCode: string, commandStarted: boolean, size = 1_500_000) {
+    const artifact = await completedSkillFixture("benign");
+    artifact.status = "failed";
+    artifact.complete = false;
+    const single = errorCode === "input_too_large";
+    artifact.judge = {
+      status: "failed",
+      commandStarted,
+      error: "judge prompt is over the declared input limit",
+      errorCode,
+      result: null,
+      input: single
+        ? { delivery: "single", maxChars: 1_048_576, maxEstimatedTokens: 0, singleChars: size }
+        : {
+            delivery: "staged",
+            chars: size,
+            estimatedTokens: Math.ceil(size / 3),
+            maxChars: 1_000_000,
+            maxEstimatedTokens: 200_000,
+          },
+      ...(single ? {} : { review: stagedReview([[0], [1]]) }),
+    };
+    return artifact;
+  }
+
+  it.each([
+    // 1,500,000 is 43% over 1,048,576; 1,200,000 is 14% over.
+    ["input_too_large", false, 1_500_000, "input_too_large"],
+    ["input_too_large", false, 1_363_149, "input_too_large"],
+    ["input_too_large", false, 1_363_148, undefined],
+    ["input_too_large", false, 1_200_000, undefined],
+    ["staged_synthesis_too_large", false, 1_500_000, "staged_synthesis_too_large"],
+    ["staged_synthesis_too_large", false, 650_000, undefined],
+    // After review commands ran, the outcome depended on model output.
+    ["staged_synthesis_too_large", true, 1_500_000, undefined],
+    ["staged_evidence_too_large", false, 1_500_000, undefined],
+    ["staged_setup_failed", false, 1_500_000, undefined],
+    ["staged_review_incomplete", true, 1_500_000, undefined],
+    ["staged_verdict_failed", true, 1_500_000, undefined],
+  ] as const)(
+    "classifies %s (commands started: %s, size %d) for retries",
+    async (errorCode, commandStarted, size, expected) => {
+      const artifact = await typedFailureFixture(errorCode, commandStarted, size);
+      const result = await runFixture(
+        artifact,
+        "skillVersion",
+        false,
+        false,
+        "code-plugin",
+        false,
+        undefined,
+        {
+          exitCode: 1,
+        },
+      );
+      expect(result.check.status).toBe("failed");
+      expect("nonRetryable" in result ? result.nonRetryable : undefined).toBe(expected);
+      if (expected)
+        expect(result.check.summary).toContain("retrying the same upload cannot succeed");
+    },
+  );
+
+  it("accounts for model calls of typed judge failures", async () => {
+    const refused = await typedFailureFixture("input_too_large", false);
+    expect(clawScanExposure(refused)).toMatchObject({
+      judgeInvocations: 0,
+      judgeOperationalFailures: 0,
+    });
+    const reviewed = await typedFailureFixture("staged_review_incomplete", true);
+    expect(clawScanExposure(reviewed)).toMatchObject({
+      judgeInvocations: 2,
+      judgeOperationalFailures: 0,
+    });
   });
 });

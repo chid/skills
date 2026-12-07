@@ -40,7 +40,8 @@ type EphemeralRetentionPolicy = BaseRetentionPolicy & {
     | "dayStart"
     | "processedAt"
     | "createdAt"
-    | "observedAt";
+    | "observedAt"
+    | "hourStart";
   expirationIndex?: string;
   retention: string;
 };
@@ -194,6 +195,18 @@ export const RETENTION_POLICIES = {
     prune: "retention.pruneExpiredPublishFinalizationCursorsInternal",
     retention: "Removed when the sweep wraps, or after 24 hours without progress.",
   }),
+  publicationOutcomeRollups: ephemeral(
+    "Hourly terminal publish-outcome counts feed the 24-hour alert window and a 7-day quiet lookback.",
+    {
+      expirationField: "hourStart",
+      expirationIndex: "by_hour_kind_outcome_class",
+      prune: "prepublicationObservability.evaluatePublicationOutcomeAlertsInternal",
+      retention: "35 days after the hourly bucket starts.",
+    },
+  ),
+  publicationOutcomeAlerts: permanent(
+    "Bounded alert refire state: one row per alert rule and allowlisted outcome class.",
+  ),
   publishAttempts: ephemeral(
     "Private staged publish workflow state expires unless later retained by moderation policy.",
     {
@@ -272,6 +285,11 @@ export const RETENTION_POLICIES = {
     expirationField: "expiresAt",
     prune: "usage-time validation plus pending retention cleanup",
     retention: "Publish token expiry.",
+  }),
+  pluginPortalUploads: ephemeral("Actor-bound plugin archive staging and retry receipts.", {
+    expirationField: "expirationTime",
+    prune: "pluginPortalUploads.expire (one scheduled deletion per ticket)",
+    retention: "One hour. Only the staged input is deleted; releases own separate artifacts.",
   }),
   packagePublishUploadTickets: ephemeral("Upload tickets expire shortly after creation.", {
     expirationField: "expiresAt",

@@ -26,6 +26,7 @@ import {
 } from "./lib/packageInspectorOutcome";
 import { packagePublishTokenFields } from "./lib/packagePublishTokenValidators";
 import {
+  bundleManifestFormatValidator,
   packagePublishActorValidator,
   packageTemplateInventoryValidator,
 } from "./lib/packageReleaseValidators";
@@ -34,6 +35,12 @@ import {
   pluginCategoryClassificationValidator,
   pluginCategoryReviewValidator,
 } from "./lib/pluginCategoryClassificationContract";
+import { pluginPortalFormat, pluginPortalReceipt } from "./lib/pluginPortalContract";
+import {
+  publicationOutcomeAlertRuleValidator,
+  publicationOutcomeClassValidator,
+  publicationOutcomeValidator,
+} from "./lib/publicationOutcomeContract";
 import { storedTemporalBenchmarkValidator } from "./lib/publisherAbuseBenchmark";
 import { publisherAbusePortfolioEvidenceValidator } from "./lib/publisherAbuseOwnerSynchronyContract";
 import {
@@ -666,6 +673,48 @@ const packageCompatibilityValidator = v.optional(
   }),
 );
 
+// Portable OpenClaw palette subset read by ClawHub's theme chip and preview, in camelCase
+// (muted-foreground -> mutedForeground). See convex/lib/pluginThemes.ts.
+const themePreviewPaletteValidator = v.object({
+  background: v.string(),
+  foreground: v.string(),
+  card: v.string(),
+  primary: v.string(),
+  primaryForeground: v.string(),
+  secondary: v.string(),
+  secondaryForeground: v.string(),
+  mutedForeground: v.string(),
+  accent: v.string(),
+  accentForeground: v.string(),
+  border: v.string(),
+  fontSans: v.optional(v.string()),
+  fontMono: v.optional(v.string()),
+});
+
+const themePreviewValidator = v.object({
+  id: v.string(),
+  name: v.string(),
+  light: v.optional(themePreviewPaletteValidator),
+  dark: v.optional(themePreviewPaletteValidator),
+  backgrounds: v.optional(
+    v.object({ light: v.optional(v.string()), dark: v.optional(v.string()) }),
+  ),
+});
+
+const themeChipColorsValidator = v.object({
+  background: v.string(),
+  foreground: v.string(),
+  accent: v.string(),
+  primary: v.string(),
+});
+
+const themeChipValidator = v.object({
+  id: v.string(),
+  name: v.string(),
+  light: v.optional(themeChipColorsValidator),
+  dark: v.optional(themeChipColorsValidator),
+});
+
 export const pluginManifestSummaryValidator = v.object({
   schemaVersion: v.literal(1),
   contracts: v.optional(v.record(v.string(), v.array(v.string()))),
@@ -673,6 +722,8 @@ export const pluginManifestSummaryValidator = v.object({
   channels: v.optional(v.array(v.string())),
   categories: v.optional(v.array(v.string())),
   icon: v.optional(v.string()),
+  recommendedPrompts: v.optional(v.array(v.string())),
+  themes: v.optional(v.array(themePreviewValidator)),
   compatibility: v.optional(
     v.object({
       pluginApiRange: v.optional(v.string()),
@@ -1218,6 +1269,32 @@ const publishAttempts = defineTable({
   .index("by_user_status_created", ["userId", "status", "createdAt"])
   .index("by_owner_publisher_status_created", ["ownerPublisherId", "status", "createdAt"]);
 
+// Hourly count of attempts reaching a terminal outcome, by normalized class.
+// Written by the publishAttempts trigger; never holds error text or slugs.
+// See specs/publication-outcome-alerts.md.
+const publicationOutcomeRollups = defineTable({
+  hourStart: v.number(),
+  kind: v.union(v.literal("skill"), v.literal("package")),
+  outcome: publicationOutcomeValidator,
+  outcomeClass: publicationOutcomeClassValidator,
+  // First terminal outcomes only; operator-retried attempts are repeatOutcomes.
+  attempts: v.number(),
+  repeatOutcomes: v.number(),
+  // Distinct owner publisher/user IDs, capped; internal, never logged.
+  publisherKeys: v.array(v.string()),
+  updatedAt: v.number(),
+})
+  .index("by_hour_kind_outcome_class", ["hourStart", "kind", "outcome", "outcomeClass"])
+  .index("by_class_and_hour", ["outcomeClass", "hourStart"]);
+
+// Last time each terminal-outcome alert fired, so the 5-minute evaluation
+// emits one alert event per incident window instead of one per run.
+const publicationOutcomeAlerts = defineTable({
+  rule: publicationOutcomeAlertRuleValidator,
+  outcomeClass: publicationOutcomeClassValidator,
+  lastFiredAt: v.number(),
+}).index("by_rule_and_class", ["rule", "outcomeClass"]);
+
 const skillVersionFingerprints = defineTable({
   skillId: v.id("skills"),
   versionId: v.id("skillVersions"),
@@ -1556,6 +1633,9 @@ const packages = defineTable({
       createdAt: v.number(),
       changelog: v.string(),
       icon: v.optional(v.string()),
+      // Theme-only latest release: first theme for the card preview, one chip per theme.
+      themePreview: v.optional(themePreviewValidator),
+      themeChips: v.optional(v.array(themeChipValidator)),
       compatibility: packageCompatibilityValidator,
       verification: packageVerificationValidator,
       artifact: packageArtifactSummaryValidator,
@@ -1708,6 +1788,7 @@ const packageReleases = defineTable({
   extractedPackageJson: v.optional(v.any()),
   extractedPluginManifest: v.optional(v.any()),
   normalizedBundleManifest: v.optional(v.any()),
+  bundleManifestFormat: bundleManifestFormatValidator,
   manifestSearchTerms: v.optional(v.array(v.string())),
   pluginManifestSummary: v.optional(pluginManifestSummaryValidator),
   categoryClassification: v.optional(pluginCategoryClassificationValidator),
@@ -2128,6 +2209,20 @@ const packagePublishTokens = defineTable({
   .index("by_hash", ["tokenHash"])
   .index("by_package", ["packageId", "version", "createdAt"])
   .index("by_package_revoked_created", ["packageId", "revokedAt", "createdAt"]);
+
+const pluginPortalUploads = defineTable({
+  userId: v.id("users"),
+  reference: v.string(),
+  format: pluginPortalFormat,
+  size: v.number(),
+  sha256: v.string(),
+  contentType: v.string(),
+  expirationTime: v.number(),
+  storageId: v.optional(v.id("_storage")),
+  target: v.optional(v.string()),
+  claimUntil: v.optional(v.number()),
+  receipt: v.optional(pluginPortalReceipt),
+});
 
 const packagePublishUploadTickets = defineTable({
   kind: v.union(v.literal("user"), v.literal("github-actions")),
@@ -4229,6 +4324,7 @@ export default defineSchema({
   packageTrustedPublishers,
   packagePublishTokens,
   packagePublishUploadTickets,
+  pluginPortalUploads,
   packageBadges,
   featuredSelections,
   packageSearchDigest,
@@ -4240,6 +4336,8 @@ export default defineSchema({
   skillPresentationAssets,
   publishAttempts,
   publishFinalizationCursors,
+  publicationOutcomeRollups,
+  publicationOutcomeAlerts,
   skillVersionFingerprints,
   skillBadges,
   skillEmbeddings,

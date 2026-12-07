@@ -8,7 +8,17 @@ import type {
 export type { SkillSpectorAnalysis, AigFinding, AigAnalysis };
 
 import { mkdirSync, readFileSync } from "node:fs";
-import { appendFile, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -87,7 +97,11 @@ import {
   type SecurityScanJobHealth,
   type SecurityScanQueueHealth,
 } from "./security-scan-worker-summary";
-import { configuredClawScanJudgeModel, securityScannerEnvironment } from "./securityModelPolicy";
+import {
+  configuredClawScanJudgeModel,
+  securityScannerEnvironment,
+  workerScannerEnvironment,
+} from "./securityModelPolicy";
 import {
   isAdjudicableSkillSpectorResult,
   isUsableSkillSpectorCompleteBundleChild,
@@ -911,6 +925,12 @@ export async function writeArtifactWorkspace(job: ClaimedJob, workspace: string)
       if (entry.startsWith("/") || entry.split("/").includes("..")) {
         throw new Error(`Unsafe tarball entry: ${entry}`);
       }
+      // Upload validation admits directory entries anywhere, but only package/
+      // content is installable. A stray top-level entry (for example a mode-000
+      // .git) would land beside the scan root and is never what users install.
+      if (entry !== "package" && !entry.startsWith("package/")) {
+        throw new Error(`Tarball entry outside package/: ${entry}`);
+      }
     }
     const verboseListing = await runCommand("tar", ["-tvzf", tarballPath], {
       cwd: workspace,
@@ -923,7 +943,26 @@ export async function writeArtifactWorkspace(job: ClaimedJob, workspace: string)
       cwd: workspace,
       timeoutMs: 60_000,
     });
+    // tar restores archive modes. A mode-000 package/ hides package.json, which
+    // silently moved the scan root to artifact/ and made scanners fail on
+    // unreadable entries; scanners must read every file this private copy holds.
+    await grantOwnerAccess(join(workspace, "artifact", "package"));
   }
+}
+
+async function grantOwnerAccess(path: string) {
+  const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!info || info.isSymbolicLink()) return;
+  if (info.isDirectory()) {
+    // Fix the directory before listing it: a mode-000 directory cannot be read.
+    await chmod(path, (info.mode & 0o7777) | 0o700);
+    for (const name of await readdir(path)) await grantOwnerAccess(join(path, name));
+    return;
+  }
+  if (info.isFile()) await chmod(path, (info.mode & 0o7777) | 0o600);
 }
 
 async function fileExists(path: string) {
@@ -949,7 +988,7 @@ function codexEnv(workspace: string) {
     const value = process.env[key];
     if (value !== undefined) env[key] = value;
   }
-  Object.assign(env, securityScannerEnvironment(process.env));
+  Object.assign(env, workerScannerEnvironment(process.env));
   const codexHome = resolveCodexWorkerHome(process.env, LOCAL_CODEX_HOME);
   if (codexHome) {
     mkdirSync(codexHome, { recursive: true });
@@ -2499,12 +2538,21 @@ export async function resolveClawScanTarget(workspace: string, job: ClaimedJob) 
   if (job.job.targetKind === "packageRelease") {
     const pkg = job.target.package as Record<string, unknown> | undefined;
     if (pkg?.family === "template" || pkg?.family === "claw") return root;
-    // Scan jobs contain already-admitted immutable artifacts. Older bundles may
-    // carry multiple harness manifests or only the native envelope. Preserve
-    // their prior selection order; strict new-publish admission lives separately
-    // in selectPluginManifest. Selecting a manifest still scans the full root.
     if (pkg?.family === "bundle-plugin") {
-      const marker = PLUGIN_BUNDLE_MANIFESTS.find((_, index) => present[index + 2]);
+      const available = PLUGIN_BUNDLE_MANIFESTS.filter((_, index) => present[index + 2]);
+      const admitted = job.target.release?.bundleManifestFormat;
+      if (admitted !== undefined) {
+        const selected = available[0]; // OpenClaw host precedence, independent of archive order.
+        if (!selected || selected.format !== admitted) {
+          throw new Error("Bundle scan manifest does not match its admitted format");
+        }
+        return `${root}/${selected.path}`;
+      }
+      // Unversioned historical jobs retain their original Codex/Claude/Cursor
+      // selection and native-envelope fallback. All paths still scan the full root.
+      const marker = (["codex", "claude", "cursor"] as const)
+        .map((format) => available.find((entry) => entry.format === format))
+        .find((entry) => entry !== undefined);
       if (marker) return `${root}/${marker.path}`;
       if (present[1]) return `${root}/openclaw.plugin.json`;
       throw new Error("Bundle scan requires a supported manifest or legacy native envelope");

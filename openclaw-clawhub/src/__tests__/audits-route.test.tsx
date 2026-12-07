@@ -4,7 +4,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { getFunctionName } from "convex/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Route } from "../routes/audits";
@@ -113,10 +113,14 @@ it("ignores a queued observer callback from the previous audit target", async ()
   const router = auditRouter();
   render(<RouterProvider router={router} />);
   await screen.findByText("skills-first");
+  await waitFor(() => expect(observers.at(-1)?.observe).toHaveBeenCalled());
   const oldObserver = observers.at(-1)!;
 
   await act(async () => router.navigate({ to: "/audits", search: { type: "plugins" } }));
   await screen.findByText("plugins-first");
+  expect(screen.getByRole("link", { name: /plugins-first/ }).getAttribute("href")).toBe(
+    "/owner/plugins/plugins-first",
+  );
   expect(oldObserver.disconnect).toHaveBeenCalled();
   const calls = queryMock.mock.calls.length;
   await act(async () => intersect(oldObserver));

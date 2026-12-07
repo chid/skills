@@ -15,6 +15,7 @@ import {
   canAdmitSecurityScan,
   pluginScanBudget,
   securityWorkerDeadline,
+  skillScanBudget,
 } from "../../convex/lib/securityWorkerBudgets";
 import { runWorkerCommand, CommandFailure } from "../lib/runWorkerCommand";
 import { numberFrom, optionalNumberFrom, requireEnv } from "../lib/scriptConfig";
@@ -24,8 +25,13 @@ import {
   redactWorkerPublicErrorMessage,
   redactWorkerPublicText,
 } from "../lib/workerRedaction";
-import type { ClawHubProfile } from "./clawscan-decisions";
-import { isTypedScannerJudgeRun } from "./clawscan-decisions";
+import type { ClawHubProfile, NonRetryableClawScanFailure } from "./clawscan-decisions";
+import {
+  deterministicJudgeFailure,
+  isTypedScannerJudgeRun,
+  judgeDelivery,
+  stagedJudgeDeliveryAllowed,
+} from "./clawscan-decisions";
 import { projectSkillSpectorReport } from "./clawscan-diagnostic-skillspector";
 import {
   withClawScanDockerCleanup,
@@ -58,7 +64,7 @@ import {
   validateClawScanArtifactForClawHubProfile,
   writeArtifactWorkspace,
 } from "./run-codex-scan-worker";
-import { securityScannerEnvironment } from "./securityModelPolicy";
+import { securityScannerEnvironment, workerScannerEnvironment } from "./securityModelPolicy";
 import { isAdjudicableSkillSpectorResult } from "./skillSpectorReportPolicy";
 
 type ClaimedPrePublicationAttempt = {
@@ -119,6 +125,8 @@ type TruffleHogResult = WorkerCheckResult & {
 
 type ClawScanResult = {
   check: WorkerCheckResult;
+  // Set when retrying the same bytes cannot succeed (see deterministicJudgeFailure).
+  nonRetryable?: NonRetryableClawScanFailure;
   analysis?: StoredLlmAnalysis;
   aigAnalysis?: AigAnalysis;
   skillSpectorAnalysis?: SkillSpectorAnalysis;
@@ -133,6 +141,7 @@ type ProcessAttemptDeps = {
     workspace: string,
     onExposure?: (exposure: ClawScanExposure) => void,
     onExecutionReport?: (report: NativeExecutionReport) => Promise<void>,
+    options?: NativeClawScanOptions,
   ) => Promise<ClawScanResult>;
   runTruffleHog?: (workspace: string) => Promise<TruffleHogResult>;
   writeWorkspace?: (job: ClaimedJob, workspace: string) => Promise<void>;
@@ -405,14 +414,40 @@ export async function runNativeTruffleHog(workspace: string): Promise<TruffleHog
   };
 }
 
-export const DEFAULT_PREPUBLICATION_CLAWSCAN_TIMEOUT_MS = 15 * 60 * 1000;
+export const DEFAULT_PREPUBLICATION_CLAWSCAN_TIMEOUT_MS = skillScanBudget.subprocessMs;
 
 export function clawScanTimeoutMs(wholePlugin = false) {
   if (wholePlugin) return pluginScanBudget.subprocessMs;
+  // PREPUBLICATION_CLAWSCAN_TIMEOUT_MS may only shorten the skill budget; the
+  // check lease is sized for it, so a longer override could outlive the lease.
   const parsed = Number(process.env.PREPUBLICATION_CLAWSCAN_TIMEOUT_MS);
   return Number.isFinite(parsed) && parsed > 0
-    ? parsed
+    ? Math.min(parsed, DEFAULT_PREPUBLICATION_CLAWSCAN_TIMEOUT_MS)
     : DEFAULT_PREPUBLICATION_CLAWSCAN_TIMEOUT_MS;
+}
+
+export type NativeClawScanOptions = {
+  // Absolute expiry of the attempt's check claim. A skill scan is stopped early
+  // enough to retain its report and complete before this, so a verdict is never
+  // committed on an expired claim (the backend also rejects that).
+  checkClaimExpiresAt?: number;
+  now?: () => number;
+};
+
+export class ClawScanLeaseExhaustedError extends Error {
+  constructor() {
+    super("Check claim lease has too little time left to run ClawScan");
+    this.name = "ClawScanLeaseExhaustedError";
+  }
+}
+
+export function skillClawScanTimeoutMs(options: NativeClawScanOptions = {}) {
+  const budget = clawScanTimeoutMs();
+  if (options.checkClaimExpiresAt === undefined) return budget;
+  const now = (options.now ?? Date.now)();
+  const leaseBound = options.checkClaimExpiresAt - now - skillScanBudget.completionHeadroomMs;
+  if (leaseBound <= 0) throw new ClawScanLeaseExhaustedError();
+  return Math.min(budget, leaseBound);
 }
 
 function clawScanCommand() {
@@ -655,6 +690,7 @@ export async function runNativeClawScan(
   workspace: string,
   onExposure?: (exposure: ClawScanExposure) => void,
   onExecutionReport?: (report: NativeExecutionReport) => Promise<void>,
+  options: NativeClawScanOptions = {},
 ): Promise<ClawScanResult> {
   const artifactPath = join(workspace, "clawscan-result.json");
   const target = await resolveClawScanTarget(workspace, job);
@@ -698,6 +734,8 @@ export async function runNativeClawScan(
     if (sandbox === "docker" && sandboxImage) args.push("--sandbox-image", sandboxImage);
   }
 
+  // Plugins keep their fixed native budget; skills are bounded by their lease.
+  const skillTimeoutMs = nativeMcp ? undefined : skillClawScanTimeoutMs(options);
   onExposure?.(clawScanExposure());
   const startedAt = Date.now();
   let output: { code: number | null; stdout: string; stderr: string } | undefined;
@@ -739,9 +777,9 @@ export async function runNativeClawScan(
           env: {
             ...restrictedChildEnvironment(workspace),
             ...clawScanDockerEnvironment(process.env),
-            ...securityScannerEnvironment(process.env),
+            ...workerScannerEnvironment(process.env),
           },
-          timeoutMs: clawScanTimeoutMs(),
+          timeoutMs: skillTimeoutMs ?? clawScanTimeoutMs(),
           onOutput: (captured) => {
             output = captured;
           },
@@ -788,6 +826,19 @@ export async function runNativeClawScan(
     };
     if (output.code !== 0) {
       logFailureDiagnostic();
+      const root = artifactPresence === "present" ? asRecord(artifact) : undefined;
+      const deterministic = deterministicJudgeFailure(root);
+      if (deterministic) {
+        return {
+          nonRetryable: deterministic,
+          check: {
+            status: "failed",
+            summary: publicText(
+              `ClawScan judge evidence cannot be delivered within the judge's limits (${deterministic}); retrying the same upload cannot succeed: ${String(asRecord(root?.judge)?.error ?? "")}`,
+            ),
+          },
+        };
+      }
       return {
         check: {
           status: "failed",
@@ -827,7 +878,13 @@ export async function runNativeClawScan(
     );
     if (parsed.error || !parsed.analysis) {
       logFailureDiagnostic();
+      // A staged verdict while staged delivery is disabled in ClawHub fails the
+      // same way on every retry of the same bytes and pin.
+      const staged =
+        judgeDelivery(asRecord(asRecord(artifact)?.judge)) === "staged" &&
+        !stagedJudgeDeliveryAllowed();
       return {
+        ...(staged ? { nonRetryable: "staged_delivery_not_allowed" as const } : {}),
         check: {
           status: "failed",
           summary: publicText(parsed.error ?? "ClawScan did not return a usable result."),
@@ -908,6 +965,7 @@ async function completeAttempt(
   clawscanAnalysis?: StoredLlmAnalysis,
   aigAnalysis?: AigAnalysis,
   skillSpectorAnalysis?: SkillSpectorAnalysis,
+  nonRetryable?: NonRetryableClawScanFailure,
 ) {
   return await client.action(api.publishAttempts.completePrePublicationChecks, {
     token,
@@ -919,7 +977,16 @@ async function completeAttempt(
     ...(clawscanAnalysis ? { clawscanAnalysis } : {}),
     ...(aigAnalysis ? { aigAnalysis } : {}),
     ...(skillSpectorAnalysis ? { skillSpectorAnalysis } : {}),
+    // Older backends reject unknown fields: send only once enabled after the
+    // backend accepting clawscanFailure is deployed.
+    ...(nonRetryable && clawscan.status === "failed" && reportNonRetryableFailures()
+      ? { clawscanFailure: { nonRetryable: true as const, code: nonRetryable } }
+      : {}),
   });
+}
+
+export function reportNonRetryableFailures(env: NodeJS.ProcessEnv = process.env) {
+  return env.PREPUBLICATION_REPORT_NONRETRYABLE_FAILURES === "true";
 }
 
 async function retainExecutionReport(
@@ -1130,6 +1197,7 @@ export async function processPrePublicationAttempt(
     let clawscanAnalysis: StoredLlmAnalysis | undefined;
     let aigAnalysis: AigAnalysis | undefined;
     let skillSpectorAnalysis: SkillSpectorAnalysis | undefined;
+    let clawscanNonRetryable: NonRetryableClawScanFailure | undefined;
     const existingClawscanAnalysis = attempt.existingClawscanAnalysis;
     const existingAigAnalysis = attempt.existingAigAnalysis;
     if (
@@ -1164,11 +1232,13 @@ export async function processPrePublicationAttempt(
           async (report) => {
             executionReport = report;
           },
+          { checkClaimExpiresAt: attempt.checkClaimExpiresAt },
         );
         clawscanAnalysis = review.analysis;
         aigAnalysis = review.aigAnalysis;
         skillSpectorAnalysis = review.skillSpectorAnalysis;
         clawscan = review.check;
+        clawscanNonRetryable = review.nonRetryable;
       } catch (error) {
         if (error instanceof ClawScanContainerCleanupError) throw error;
         clawscan = {
@@ -1196,6 +1266,7 @@ export async function processPrePublicationAttempt(
       clawscanAnalysis,
       aigAnalysis,
       skillSpectorAnalysis,
+      clawscanNonRetryable,
     );
     logger.info(
       {
@@ -1215,9 +1286,26 @@ export async function processPrePublicationAttempt(
     if (error instanceof ClawScanContainerCleanupError) {
       preserveWorkspace = true;
       logger.error(
-        { event: "prepublication_container_cleanup_unconfirmed", attemptId: attempt.attemptId },
+        {
+          event: "prepublication_container_cleanup_unconfirmed",
+          attemptId: attempt.attemptId,
+          ...ClawScanContainerCleanupError.diagnostics(error),
+        },
         "ClawScan container removal unconfirmed; preserving workspace and stopping worker",
       );
+      // The custody error skips normal retention, which dropped the only record of
+      // why native ClawScan stopped. Store the execution already captured by the
+      // host supervisor privately while this exact claim is still active. Nothing
+      // from it reaches logs; retention is time-bounded and its failure never
+      // changes the stop or the release.
+      if (executionReport) {
+        await retainExecutionReport(token, attempt, executionReport, {
+          check: {
+            status: "failed",
+            summary: "ClawScan Docker cleanup could not be confirmed; worker stopped.",
+          },
+        });
+      }
       // Custody stays here; the attempt itself retries on another worker.
       try {
         await client.action(api.publishAttempts.releasePrePublicationChecksClaim, {

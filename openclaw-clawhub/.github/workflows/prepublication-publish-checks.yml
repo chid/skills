@@ -170,9 +170,15 @@ jobs:
       PREPUBLICATION_CHECK_KIND: ${{ github.event.client_payload.kind || inputs.kind || '' }}
       PREPUBLICATION_CHECK_SLUG: ${{ github.event.client_payload.slug || inputs.slug || '' }}
       PREPUBLICATION_CHECK_VERSION: ${{ github.event.client_payload.version || inputs.version || '' }}
-      PREPUBLICATION_CLAWSCAN_TIMEOUT_MS: ${{ vars.PREPUBLICATION_CLAWSCAN_TIMEOUT_MS || '900000' }}
+      # The skill ClawScan budget is owned by code and sized with the 55m check
+      # lease (convex/lib/securityWorkerBudgets.ts); the repository variable is unused.
       # Enable only after the backend accepts scannerSource on worker claims.
       PREPUBLICATION_REPORT_SCANNER_SOURCE: ${{ vars.PREPUBLICATION_REPORT_SCANNER_SOURCE || 'false' }}
+      # Enable only after the backend accepts clawscanFailure on completion:
+      # deterministic ClawScan judge failures then fail an attempt once.
+      PREPUBLICATION_REPORT_NONRETRYABLE_FAILURES: ${{ vars.PREPUBLICATION_REPORT_NONRETRYABLE_FAILURES || 'false' }}
+      # Staged ClawScan judge delivery stays rejected until a real-model qualification.
+      CLAWHUB_CLAWSCAN_ALLOW_STAGED_JUDGE: ${{ vars.CLAWHUB_CLAWSCAN_ALLOW_STAGED_JUDGE || 'false' }}
       # The runner is disposable and installs the reviewed, source-pinned host scanners below.
       PREPUBLICATION_CLAWSCAN_SANDBOX: "off"
       # Only plugins use Docker; skill-specific host settings remain intact.

@@ -1,6 +1,6 @@
 import {
   mkdir,
-  cp,
+  copyFile,
   access,
   readdir,
   symlink,
@@ -13,7 +13,7 @@ import {
   chmod,
   realpath,
 } from 'fs/promises';
-import { existsSync } from 'fs';
+import { existsSync, type Dirent } from 'fs';
 import { join, basename, normalize, resolve, sep, relative, dirname, extname } from 'path';
 import { homedir, platform } from 'os';
 import type { Skill, AgentType } from '../types.ts';
@@ -21,16 +21,15 @@ import type { WellKnownSkill } from '../sources/wellknown.ts';
 import {
   agents,
   detectInstalledAgents,
+  getAgentIds,
+  getAgentSkillsDirMap,
   isUniversalAgent,
   readsCanonicalGlobally,
-  getEveSubagents,
-  EVE_SUBAGENTS_DIR,
+  supportsGlobalInstall,
 } from './definitions.ts';
 import { AGENTS_DIR, SKILLS_SUBDIR } from '../utils/constants.ts';
 import { diagnostics, warn } from '../diagnostics.ts';
-import { parseFrontmatter, setFrontmatterName } from '../skills/frontmatter.ts';
-import { stringify } from 'yaml';
-import { parseSkillMd } from '../skills/discovery.ts';
+import { findSkillMdFile, parseSkillMd } from '../skills/discovery.ts';
 import { isAllowedLinkTarget, isExcluded, isExcludedPath, linkRoot } from '../skills/hash.ts';
 import { sanitizeMetadata, sanitizeName } from '../skills/sanitize.ts';
 
@@ -47,9 +46,11 @@ interface InstallOptions {
   global?: boolean;
   cwd?: string;
   mode?: InstallMode;
-  eveSubagent?: string;
+  subagent?: string;
   /** Create a missing agent-specific project root because the user selected this agent. */
   createMissingAgentRoot?: boolean;
+  /** Internal: canonical directory was already prepared for this skill in the current install pass. */
+  canonicalAlreadyPrepared?: boolean;
 }
 
 interface InstallResult {
@@ -86,16 +87,21 @@ export function shouldSkipProjectAgentDir(
   cwd: string,
   createMissingAgentRoot: boolean
 ): boolean {
+  const agentConfig = agents[agentType];
   if (
     isGlobal ||
     isUniversalAgent(agentType) ||
     createMissingAgentRoot ||
-    agents[agentType].createProjectSkillsDirByDefault
+    agentConfig.createProjectSkillsDirByDefault
   ) {
     return false;
   }
 
-  const agentRoot = agents[agentType].skillsDir.split('/')[0]!;
+  if (agentConfig.detectProject) {
+    return !agentConfig.detectProject(cwd);
+  }
+
+  const agentRoot = agentConfig.skillsDir.split('/')[0]!;
   return !existsSync(join(cwd, agentRoot));
 }
 
@@ -119,48 +125,39 @@ export function getCanonicalSkillsDir(global: boolean, cwd?: string): string {
 }
 
 /**
- * Resolve the skills directory for a specific Eve subagent, relative to the
- * project root: `agent/subagents/<name>/skills`. The subagent name is
- * sanitized to prevent directory traversal when it originates from user input.
- */
-export function getEveSubagentSkillsDir(subagent: string, cwd?: string): string {
-  const baseDir = cwd || process.cwd();
-  return join(baseDir, EVE_SUBAGENTS_DIR, sanitizeName(subagent), 'skills');
-}
-
-/**
  * Gets the base directory for an agent's skills, respecting universal agents.
  * Universal agents always use the canonical directory, which prevents
  * redundant symlinks and double-listing of skills.
  *
- * For Eve, an optional `eveSubagent` targets a subagent's skills directory
- * (`agent/subagents/<name>/skills`) instead of the root agent's `agent/skills`.
+ * For subagent-capable agents, an optional `subagent` targets that subagent's
+ * project-scoped skills directory instead of the root agent's directory.
  */
 export function getAgentBaseDir(
   agentType: AgentType,
   global: boolean,
   cwd?: string,
-  eveSubagent?: string
+  subagent?: string
 ): string {
   if (global ? readsCanonicalGlobally(agentType) : isUniversalAgent(agentType)) {
     return getCanonicalSkillsDir(global, cwd);
   }
 
-  // Eve subagents are inherently project-scoped — they live under the project's
-  // agent/ directory, so the `global` flag does not apply here.
-  if (agentType === 'eve' && eveSubagent) {
-    return getEveSubagentSkillsDir(eveSubagent, cwd);
+  const agent = agents[agentType];
+
+  // Subagents are inherently project-scoped, so the `global` flag does not apply.
+  if (subagent && agent.subagents) {
+    return agent.subagents.getSkillsDir(subagent, cwd);
   }
 
-  const agent = agents[agentType];
   const baseDir = global ? homedir() : cwd || process.cwd();
 
   if (global) {
-    if (agent.globalSkillsDir === undefined) {
+    const globalDir = agent.globalSkillsDir;
+    if (globalDir === undefined) {
       // This should be caught by callers checking support
       return join(baseDir, agent.skillsDir);
     }
-    return agent.globalSkillsDir;
+    return globalDir;
   }
 
   return join(baseDir, agent.skillsDir);
@@ -268,28 +265,20 @@ async function createSymlink(target: string, linkPath: string): Promise<boolean>
     // Also check with symlinks resolved in parent directories.
     // This handles cases where e.g. ~/.claude/skills is a symlink to ~/.agents/skills,
     // so ~/.claude/skills/<skill> and ~/.agents/skills/<skill> are physically the same.
-    const realTargetWithParents = await resolveParentSymlinks(target);
-    const realLinkPathWithParents = await resolveParentSymlinks(linkPath);
+    const [realTargetWithParents, realLinkPathWithParents] = await Promise.all([
+      resolveParentSymlinks(target),
+      resolveParentSymlinks(linkPath),
+    ]);
 
     if (realTargetWithParents === realLinkPathWithParents) {
       return true;
     }
 
-    // Throws past the catch below: falling back to copy would hit the same guard.
-    await assertNotCategoryDir(linkPath);
-
+    let existingStats: Awaited<ReturnType<typeof lstat>> | undefined;
     try {
-      const stats = await lstat(linkPath);
-      if (stats.isSymbolicLink()) {
-        // A link that already resolves to target returned above, so this one points
-        // elsewhere or nowhere.
-        await rm(linkPath);
-      } else {
-        await rm(linkPath, { recursive: true });
-      }
+      existingStats = await lstat(linkPath);
     } catch (err: unknown) {
       // ELOOP = circular symlink, ENOENT = doesn't exist
-      // For ELOOP, try to remove the broken symlink
       if (err && typeof err === 'object' && 'code' in err && err.code === 'ELOOP') {
         try {
           await rm(linkPath, { force: true });
@@ -297,7 +286,24 @@ async function createSymlink(target: string, linkPath: string): Promise<boolean>
           // If we can't remove it, symlink creation will fail and trigger copy fallback
         }
       }
-      // For ENOENT or other errors, continue to symlink creation
+    }
+
+    if (existingStats) {
+      // Throws past the catch below: falling back to copy would hit the same guard.
+      if (existingStats.isDirectory()) {
+        await assertNotCategoryDir(linkPath);
+      }
+      try {
+        if (existingStats.isSymbolicLink()) {
+          // A link that already resolves to target returned above, so this one points
+          // elsewhere or nowhere.
+          await rm(linkPath);
+        } else {
+          await rm(linkPath, { recursive: true });
+        }
+      } catch {
+        // Continue to symlink creation
+      }
     }
 
     const linkDir = dirname(linkPath);
@@ -341,7 +347,7 @@ function resolveInstallTarget(rawName: string, agentType: AgentType, options: In
   const cwd = options.cwd || process.cwd();
   const installMode = options.mode ?? 'symlink';
 
-  if (isGlobal && agents[agentType].globalSkillsDir === undefined) {
+  if (isGlobal && !supportsGlobalInstall(agentType)) {
     return globalUnsupported(agentType, installMode);
   }
 
@@ -349,12 +355,12 @@ function resolveInstallTarget(rawName: string, agentType: AgentType, options: In
   const skillName = sanitizeName(rawName);
 
   // Agent-specific location (for symlink)
-  const agentBase = getAgentBaseDir(agentType, isGlobal, cwd, options.eveSubagent);
+  const agentBase = getAgentBaseDir(agentType, isGlobal, cwd, options.subagent);
   const agentDir = join(agentBase, skillName);
 
-  // Canonical location: .agents/skills/<skill-name>
+  // Canonical location: .agents/skills/<skill-name> (or the agent's own dir when it owns its canonical copy)
   const canonicalBase =
-    agentType === 'eve' && installMode === 'symlink'
+    agents[agentType].ownsCanonicalDir && installMode === 'symlink'
       ? agentBase
       : getCanonicalSkillsDir(isGlobal, cwd);
   const canonicalDir = join(canonicalBase, skillName);
@@ -426,11 +432,12 @@ async function installForAgent(
     // Universal agents read the canonical global dir, so they need no agent-specific
     // symlink (e.g. ~/.copilot/skills), which would only duplicate the skill.
     const readsCanonical = isGlobal && readsCanonicalGlobally(agentType);
+    const skipCanonicalWrite = sourceIsCanonical || options.canonicalAlreadyPrepared === true;
     // Check every target before writing, so a refusal leaves nothing behind (#1723).
-    if (!sourceIsCanonical) await assertNotCategoryDir(canonicalDir);
+    if (!skipCanonicalWrite) await assertNotCategoryDir(canonicalDir);
     if (!readsCanonical && !skipsAgentDir()) await assertNotCategoryDir(agentDir);
 
-    if (!sourceIsCanonical) {
+    if (!skipCanonicalWrite) {
       // Link mode: the canonical dir itself points at the source, nothing is copied.
       const linked =
         installMode === 'link' && !!source.path && (await createSymlink(source.path, canonicalDir));
@@ -475,45 +482,16 @@ export function installSkillForAgent(
 export async function setInstalledSkillName(path: string, name: string): Promise<void> {
   const stats = await lstat(path).catch(() => null);
   if (!stats || stats.isSymbolicLink()) return;
-  const file = stats.isDirectory() ? join(path, 'SKILL.md') : path;
+  const file = stats.isDirectory() ? await findSkillMdFile(path) : path;
+  if (!file) return;
   const fileStats = await lstat(file).catch(() => null);
   if (!fileStats?.isFile()) return;
-  const raw = await readFile(file, 'utf-8');
+  const [raw, { setFrontmatterName }] = await Promise.all([
+    readFile(file, 'utf-8'),
+    import('../skills/frontmatter.ts'),
+  ]);
   const renamed = setFrontmatterName(raw, name);
   if (renamed !== raw) await writeFile(file, renamed, 'utf-8');
-}
-
-function stripIgnoredEveFrontmatter(raw: string): string {
-  const { data, content } = parseFrontmatter(raw);
-  const eveData: Record<string, unknown> = {};
-
-  if (typeof data.name === 'string') {
-    eveData.name = data.name;
-  }
-  if (typeof data.description === 'string') {
-    eveData.description = data.description;
-  }
-  if (typeof data.license === 'string') {
-    eveData.license = data.license;
-  }
-  if (data.compatibility !== undefined) {
-    eveData.compatibility = data.compatibility;
-  }
-  if (typeof data.version === 'string' || typeof data.version === 'number') {
-    eveData.version = data.version;
-  }
-  if (data.metadata && typeof data.metadata === 'object' && !Array.isArray(data.metadata)) {
-    eveData.metadata = data.metadata;
-  }
-
-  const keys = Object.keys(eveData);
-  if (keys.length === 0) {
-    return content.replace(/^\r?\n/u, '');
-  }
-
-  // Real nested YAML, not inline JSON
-  const frontmatter = stringify(eveData).trimEnd();
-  return `---\n${frontmatter}\n---\n${content.replace(/^\r?\n/u, '')}`;
 }
 
 /**
@@ -547,8 +525,17 @@ const SKIPPED_SYMLINK = {
  * folder and be recorded as a success.
  */
 async function assertSkillMdCopyable(skillDir: string): Promise<void> {
-  const skillMd = join(skillDir, 'SKILL.md');
   const notCopyable = (reason: string) => diagnostics.SKILLS_SKILL_MD_NOT_COPYABLE({ reason });
+  let skillMd = join(skillDir, 'SKILL.md');
+  try {
+    const entries = await readdir(skillDir);
+    const match =
+      entries.find((name) => name === 'SKILL.md') ??
+      entries.filter((name) => name.toLowerCase() === 'skill.md').sort()[0];
+    if (match) skillMd = join(skillDir, match);
+  } catch {
+    // Let lstat below report missing SKILL.md.
+  }
   const entry = await lstat(skillMd).catch(() => null);
   if (!entry) throw notCopyable('SKILL.md is missing');
   if (!entry.isSymbolicLink()) return;
@@ -592,11 +579,11 @@ export async function copyDirectory(
   src: string,
   dest: string,
   agentType?: AgentType,
-  // Threaded through recursion: realpath of linkRoot(), and realpaths of
-  // the directories on the current branch (for cycle detection).
-  ctx?: { root: string; ancestors: ReadonlySet<string> }
+  // Threaded through recursion: realpath of linkRoot(), realpath of src, and
+  // realpaths of the directories on the current branch (for cycle detection).
+  ctx?: { root: string; realSrc?: string; ancestors: ReadonlySet<string> }
 ): Promise<void> {
-  const realSrc = await realpath(src);
+  const realSrc = ctx?.realSrc ?? (await realpath(src));
   const root = ctx?.root ?? (await linkRoot(src));
   if (ctx?.ancestors.has(realSrc)) {
     warn(diagnostics.SKILLS_SYMLINK_CYCLE({ path: src }));
@@ -616,6 +603,7 @@ export async function copyDirectory(
         const srcPath = join(src, entry.name);
         const destPath = join(dest, entry.name);
         let isDirectory = entry.isDirectory();
+        let childRealSrc: string | undefined;
 
         if (entry.isSymbolicLink()) {
           const verdict = await symlinkVerdict(root, srcPath);
@@ -625,53 +613,62 @@ export async function copyDirectory(
           }
           isDirectory = (await stat(srcPath)).isDirectory();
           if (isDirectory && isExcluded(entry.name, true)) return;
+        } else if (isDirectory) {
+          childRealSrc = join(realSrc, entry.name);
         }
 
         if (isDirectory) {
-          await copyDirectory(srcPath, destPath, agentType, { root, ancestors });
+          await copyDirectory(srcPath, destPath, agentType, {
+            root,
+            realSrc: childRealSrc,
+            ancestors,
+          });
           return;
         }
 
-        if (agentType === 'eve' && entry.name.toLowerCase() === 'skill.md') {
-          await writeFile(destPath, stripIgnoredEveFrontmatter(await readFile(srcPath, 'utf-8')));
+        const transformSkillMd = agentType ? agents[agentType].transformSkillMd : undefined;
+        if (transformSkillMd && entry.name.toLowerCase() === 'skill.md') {
+          await writeFile(destPath, await transformSkillMd(await readFile(srcPath, 'utf-8')));
           return;
         }
 
         // Regular file, or a symlink to a file inside the skill (checked above):
-        // copy its contents rather than the link itself.
-        await cp(srcPath, destPath, { dereference: true });
-        const sourceStats = await stat(srcPath);
+        // copyFile dereferences symlinks and avoids fs.cp's recursive setup overhead.
+        const [sourceStats] = await Promise.all([stat(srcPath), copyFile(srcPath, destPath)]);
         await chmod(destPath, sourceStats.mode & 0o777);
       })
   );
 }
 
-function isEvePackagedSkill(files: Array<{ path: string; contents?: string }>): boolean {
+function isPackagedSkill(files: Array<{ path: string; contents?: string }>): boolean {
   return files.some((file) => basename(file.path).toLowerCase() === 'skill.md');
 }
 
-function toEveFlatSkillFileName(installName: string): string {
+function toFlatSkillFileName(installName: string): string {
   return `${sanitizeName(installName)}.md`;
 }
 
-function getEveFlatSkillMarkdown(files: Array<{ path: string; contents: string }>): string {
+async function getFlatSkillMarkdown(
+  files: Array<{ path: string; contents: string }>,
+  transformSkillMd?: (content: string) => Promise<string>
+): Promise<string> {
   const skillFile = files.find((file) => basename(file.path).toLowerCase() === 'skill.md');
-  if (skillFile) return stripIgnoredEveFrontmatter(skillFile.contents);
-
-  const markdownFile = files.find((file) => extname(file.path).toLowerCase() === '.md');
-  return markdownFile ? stripIgnoredEveFrontmatter(markdownFile.contents) : '';
+  const raw =
+    skillFile?.contents ??
+    files.find((file) => extname(file.path).toLowerCase() === '.md')?.contents;
+  if (raw === undefined) return '';
+  return transformSkillMd ? transformSkillMd(raw) : raw;
 }
 
 export async function isSkillInstalled(
   skillName: string,
   agentType: AgentType,
-  options: { global?: boolean; cwd?: string; eveSubagent?: string } = {}
+  options: { global?: boolean; cwd?: string; subagent?: string } = {}
 ): Promise<boolean> {
-  const agent = agents[agentType];
   const sanitized = sanitizeName(skillName);
 
   // Agent doesn't support global installation
-  if (options.global && agent.globalSkillsDir === undefined) {
+  if (options.global && !supportsGlobalInstall(agentType)) {
     return false;
   }
 
@@ -679,7 +676,7 @@ export async function isSkillInstalled(
     agentType,
     options.global ?? false,
     options.cwd,
-    options.eveSubagent
+    options.subagent
   );
 
   const skillDir = join(targetBase, sanitized);
@@ -699,7 +696,7 @@ export async function isSkillInstalled(
 export function getInstallPath(
   skillName: string,
   agentType: AgentType,
-  options: { global?: boolean; cwd?: string; eveSubagent?: string } = {}
+  options: { global?: boolean; cwd?: string; subagent?: string } = {}
 ): string {
   const sanitized = sanitizeName(skillName);
 
@@ -707,7 +704,7 @@ export function getInstallPath(
     agentType,
     options.global ?? false,
     options.cwd,
-    options.eveSubagent
+    options.subagent
   );
   const installPath = join(targetBase, sanitized);
 
@@ -719,16 +716,16 @@ export function getInstallPath(
 }
 
 /**
- * Gets the canonical .agents/skills/<skill> path
+ * Gets the canonical .agents/skills/<skill> path (or the agent's own dir when it owns its canonical copy).
  */
 export function getCanonicalPath(
   skillName: string,
-  options: { global?: boolean; cwd?: string; agent?: AgentType; eveSubagent?: string } = {}
+  options: { global?: boolean; cwd?: string; agent?: AgentType; subagent?: string } = {}
 ): string {
   const sanitized = sanitizeName(skillName);
   const canonicalBase =
-    options.agent === 'eve'
-      ? getAgentBaseDir('eve', options.global ?? false, options.cwd, options.eveSubagent)
+    options.agent && agents[options.agent].ownsCanonicalDir
+      ? getAgentBaseDir(options.agent, options.global ?? false, options.cwd, options.subagent)
       : getCanonicalSkillsDir(options.global ?? false, options.cwd);
   const canonicalPath = join(canonicalBase, sanitized);
 
@@ -748,21 +745,37 @@ async function writeSkillFiles(
   agentType: AgentType,
   executables?: ReadonlySet<string>
 ): Promise<void> {
+  const safeFiles: Array<{
+    filePath: string;
+    fullPath: string;
+    parentDir: string;
+    content: string | Uint8Array;
+  }> = [];
+  const parentDirs = new Set<string>();
   for (const [filePath, content] of files) {
     const fullPath = join(targetDir, filePath);
     if (!isPathSafe(targetDir, fullPath)) continue;
-
     const parentDir = dirname(fullPath);
-    if (parentDir !== targetDir) await mkdir(parentDir, { recursive: true });
-
-    const stripEve =
-      agentType === 'eve' &&
-      typeof content === 'string' &&
-      basename(filePath).toLowerCase() === 'skill.md';
-    await writeFile(fullPath, stripEve ? stripIgnoredEveFrontmatter(content) : content, {
-      mode: executables?.has(filePath) ? 0o755 : undefined,
-    });
+    if (parentDir !== targetDir) parentDirs.add(parentDir);
+    safeFiles.push({ filePath, fullPath, parentDir, content });
   }
+
+  if (parentDirs.size > 0) {
+    await Promise.all([...parentDirs].map((dir) => mkdir(dir, { recursive: true })));
+  }
+
+  const transformSkillMd = agents[agentType].transformSkillMd;
+  await Promise.all(
+    safeFiles.map(async ({ filePath, fullPath, content }) => {
+      const shouldTransform =
+        transformSkillMd !== undefined &&
+        typeof content === 'string' &&
+        basename(filePath).toLowerCase() === 'skill.md';
+      await writeFile(fullPath, shouldTransform ? await transformSkillMd(content) : content, {
+        mode: executables?.has(filePath) ? 0o755 : undefined,
+      });
+    })
+  );
 }
 
 /** Install a skill whose files are held in memory (well-known and blob skills). */
@@ -811,19 +824,20 @@ export async function installBlobSkillForAgent(
   agentType: AgentType,
   options: InstallOptions = {}
 ): Promise<InstallResult> {
-  if (agentType === 'eve' && !isEvePackagedSkill(skill.files)) {
+  const agent = agents[agentType];
+  if (agent.supportsFlatMarkdownSkill && !isPackagedSkill(skill.files)) {
     const installMode = options.mode ?? 'symlink';
     const isGlobal = options.global ?? false;
-    if (isGlobal && agents.eve.globalSkillsDir === undefined) {
+    if (isGlobal && agent.globalSkillsDir === undefined) {
       return globalUnsupported(agentType, installMode);
     }
     const agentBase = getAgentBaseDir(
       agentType,
       isGlobal,
       options.cwd || process.cwd(),
-      options.eveSubagent
+      options.subagent
     );
-    const flatSkillPath = join(agentBase, toEveFlatSkillFileName(skill.installName));
+    const flatSkillPath = join(agentBase, toFlatSkillFileName(skill.installName));
     if (!isPathSafe(agentBase, flatSkillPath)) {
       return installFailure(flatSkillPath, installMode, UNSAFE_NAME_ERROR);
     }
@@ -831,7 +845,11 @@ export async function installBlobSkillForAgent(
     try {
       await mkdir(agentBase, { recursive: true });
       await rm(flatSkillPath, { recursive: true, force: true });
-      await writeFile(flatSkillPath, getEveFlatSkillMarkdown(skill.files), 'utf-8');
+      await writeFile(
+        flatSkillPath,
+        await getFlatSkillMarkdown(skill.files, agent.transformSkillMd),
+        'utf-8'
+      );
       return { success: true, path: flatSkillPath, mode: 'copy' };
     } catch (error) {
       return installFailure(flatSkillPath, installMode, error);
@@ -885,6 +903,13 @@ export async function listInstalledSkills(
   // Use a Map to deduplicate skills by scope:name
   const skillsMap: Map<string, InstalledSkill> = new Map();
   const scopes: Array<{ global: boolean; path: string; agentTypes?: AgentType[] }> = [];
+  const scopeMap = new Map<string, { global: boolean; path: string; agentTypes?: AgentType[] }>();
+
+  function addScope(scope: { global: boolean; path: string; agentTypes?: AgentType[] }): void {
+    const key = `${scope.global ? 'g' : 'p'}:${scope.path}`;
+    scopes.push(scope);
+    scopeMap.set(key, scope);
+  }
 
   function addAgentDir(
     global: boolean,
@@ -892,12 +917,23 @@ export async function listInstalledSkills(
     agent: AgentType,
     onlyIfPresent = false
   ): void {
-    const existing = scopes.find((scope) => scope.path === path && scope.global === global);
+    const key = `${global ? 'g' : 'p'}:${path}`;
+    const existing = scopeMap.get(key);
     if (existing) {
       if (options.includeDetails) existing.agentTypes?.push(agent);
     } else if (!onlyIfPresent || existsSync(path)) {
-      scopes.push({ global, path, agentTypes: [agent] });
+      addScope({ global, path, agentTypes: [agent] });
     }
+  }
+
+  const realpathCache = new Map<string, Promise<string | undefined>>();
+  function cachedRealpath(path: string): Promise<string | undefined> {
+    let pending = realpathCache.get(path);
+    if (!pending) {
+      pending = realpath(path).catch(() => undefined);
+      realpathCache.set(path, pending);
+    }
+    return pending;
   }
 
   async function recordSkill(
@@ -926,7 +962,7 @@ export async function listInstalledSkills(
       if (!entry.agents.includes(agent)) entry.agents.push(agent);
     }
     if (options.includeDetails && readers.length > 0) {
-      const canonicalPath = symlinked ? await realpath(path).catch(() => undefined) : undefined;
+      const canonicalPath = symlinked ? await cachedRealpath(path) : undefined;
       const targets = (entry.targets ??= []);
       for (const agent of readers) {
         if (!targets.some((target) => target.agent === agent && target.path === path)) {
@@ -944,9 +980,11 @@ export async function listInstalledSkills(
   // Detect which agents are actually installed
   const detectedAgents = await detectInstalledAgents(cwd);
   const agentFilter = options.agentFilter;
-  const agentsToCheck = agentFilter
-    ? detectedAgents.filter((a) => agentFilter.includes(a))
+  const agentFilterSet = agentFilter ? new Set(agentFilter) : undefined;
+  const agentsToCheck = agentFilterSet
+    ? detectedAgents.filter((a) => agentFilterSet.has(a))
     : detectedAgents;
+  const agentsToCheckSet = new Set(agentsToCheck);
 
   // Determine which scopes to scan
   const scopeTypes: Array<{ global: boolean }> = [];
@@ -957,43 +995,29 @@ export async function listInstalledSkills(
   }
 
   // Build list of directories to scan: canonical + each installed agent's directory
-  //
-  // Scanning workflow:
-  //
-  //   detectInstalledAgents()
-  //            │
-  //            ▼
-  //   for each scope (project / global)
-  //            │
-  //            ├──▶ scan canonical dir ──▶ .agents/skills, ~/.agents/skills
-  //            │
-  //            ├──▶ scan each installed agent's dir ──▶ .cursor/skills, .claude/skills, ...
-  //            │
-  //            ▼
-  //   deduplicate by skill name
-  //
-  // Trade-off: More readdir() calls, but most non-existent dirs fail fast.
-  // Skills in agent-specific dirs skip the expensive "check all agents" loop.
-  //
   for (const { global: isGlobal } of scopeTypes) {
     // Add canonical directory
-    scopes.push({ global: isGlobal, path: getCanonicalSkillsDir(isGlobal, cwd) });
+    addScope({ global: isGlobal, path: getCanonicalSkillsDir(isGlobal, cwd) });
+
+    // Resolve all agent skills dirs for this scope once (one shared homedir() lookup,
+    // no Proxy AgentConfig materialization for undetected agents).
+    const skillsDirs = getAgentSkillsDirMap(isGlobal, cwd);
 
     // Add each installed agent's skills directory
     for (const agentType of agentsToCheck) {
-      const agent = agents[agentType];
-      if (isGlobal && agent.globalSkillsDir === undefined) {
+      const agentDir = skillsDirs.get(agentType);
+      if (!agentDir) {
         continue;
       }
-      const agentDir = isGlobal ? agent.globalSkillsDir! : join(cwd, agent.skillsDir);
       addAgentDir(isGlobal, agentDir, agentType);
 
-      // Eve subagents keep their skills under agent/subagents/<name>/skills.
-      // These are project-scoped, so only scan them for the project scope.
-      if (agentType === 'eve' && !isGlobal) {
-        for (const subagent of getEveSubagents(cwd)) {
-          const subagentDir = getEveSubagentSkillsDir(subagent, cwd);
-          addAgentDir(isGlobal, subagentDir, agentType);
+      // Project-scoped subagent directories for agents that support subagents.
+      if (!isGlobal) {
+        const subagents = agents[agentType].subagents;
+        if (subagents) {
+          for (const subagent of subagents.discover(cwd)) {
+            addAgentDir(isGlobal, subagents.getSkillsDir(subagent, cwd), agentType);
+          }
         }
       }
     }
@@ -1002,85 +1026,166 @@ export async function listInstalledSkills(
     // skills were installed with `--agent <name>` but the agent is no longer
     // detected (e.g. ~/.openclaw was removed).  Only add dirs that actually
     // exist on disk to avoid unnecessary readdir errors.
-    const allAgentTypes = Object.keys(agents) as AgentType[];
-    for (const agentType of allAgentTypes) {
-      if (agentFilter && !agentFilter.includes(agentType)) continue;
-      if (agentsToCheck.includes(agentType)) continue;
-      const agent = agents[agentType];
-      if (isGlobal && agent.globalSkillsDir === undefined) continue;
-      const agentDir = isGlobal ? agent.globalSkillsDir! : join(cwd, agent.skillsDir);
+    for (const agentType of getAgentIds()) {
+      if (agentFilterSet && !agentFilterSet.has(agentType)) continue;
+      if (agentsToCheckSet.has(agentType)) continue;
+      const agentDir = skillsDirs.get(agentType);
+      if (!agentDir) continue;
       addAgentDir(isGlobal, agentDir, agentType, true);
     }
   }
 
-  for (const scope of scopes) {
-    try {
-      const entries = await readdir(scope.path, { withFileTypes: true });
+  async function resolveDirPath(dir: string): Promise<string> {
+    return (await cachedRealpath(dir)) ?? dir;
+  }
+
+  // Shared per-call directory and SKILL.md caches keyed by resolved directory path
+  // so linked agent directories share scans and fallback name lookups stay O(S + A).
+  const dirEntriesCache = new Map<string, Promise<Dirent[] | null>>();
+  function readResolvedDirEntries(realDir: string): Promise<Dirent[] | null> {
+    let pending = dirEntriesCache.get(realDir);
+    if (!pending) {
+      pending = readdir(realDir, { withFileTypes: true }).catch(() => null);
+      dirEntriesCache.set(realDir, pending);
+    }
+    return pending;
+  }
+
+  const skillCache = new Map<string, Promise<Skill | null>>();
+  function loadSkillAtDir(skillDir: string, isSymlink = false): Promise<Skill | null> {
+    if (isSymlink) {
+      return resolveDirPath(skillDir).then((realDir) => loadSkillAtDir(realDir, false));
+    }
+    let pending = skillCache.get(skillDir);
+    if (!pending) {
+      pending = findSkillMdFile(skillDir).then((skillMdPath) =>
+        skillMdPath
+          ? parseSkillMd(skillMdPath, {
+              includeInternal: true,
+              silentMissing: true,
+            })
+          : null
+      );
+      skillCache.set(skillDir, pending);
+    }
+    return pending;
+  }
+
+  interface AgentBaseIndex {
+    entriesByName: Map<string, Dirent>;
+    hasEntry(name: string): Promise<boolean>;
+    getSkillNames(): Promise<Set<string>>;
+  }
+
+  const agentBaseIndexCache = new Map<string, Promise<AgentBaseIndex | null>>();
+  async function getAgentBaseIndex(agentBase: string): Promise<AgentBaseIndex | null> {
+    const realBase = await resolveDirPath(agentBase);
+    let pending = agentBaseIndexCache.get(realBase);
+    if (!pending) {
+      pending = readResolvedDirEntries(realBase).then((entries) => {
+        if (!entries) return null;
+        const entriesByName = new Map<string, Dirent>();
+        for (const entry of entries) {
+          entriesByName.set(entry.name, entry);
+        }
+        const linkAccessCache = new Map<string, Promise<boolean>>();
+        let skillNamesPromise: Promise<Set<string>> | undefined;
+
+        return {
+          entriesByName,
+          async hasEntry(name: string): Promise<boolean> {
+            const candidate = join(realBase, name);
+            if (!isPathSafe(realBase, candidate)) return false;
+            const dirent = entriesByName.get(name);
+            if (!dirent) return false;
+            if (!dirent.isSymbolicLink()) return true;
+            let accessCheck = linkAccessCache.get(name);
+            if (!accessCheck) {
+              accessCheck = access(candidate)
+                .then(() => true)
+                .catch(() => false);
+              linkAccessCache.set(name, accessCheck);
+            }
+            return accessCheck;
+          },
+          getSkillNames(): Promise<Set<string>> {
+            if (!skillNamesPromise) {
+              skillNamesPromise = Promise.all(
+                entries.map(async (agentEntry) => {
+                  const candidateDir = join(realBase, agentEntry.name);
+                  if (!(await isDirEntryOrSymlinkToDir(agentEntry, candidateDir))) return null;
+                  if (!isPathSafe(realBase, candidateDir)) return null;
+                  const candidateSkill = await loadSkillAtDir(
+                    candidateDir,
+                    agentEntry.isSymbolicLink()
+                  );
+                  return candidateSkill?.name ?? null;
+                })
+              ).then((names) => {
+                const set = new Set<string>();
+                for (const name of names) {
+                  if (name !== null) set.add(name);
+                }
+                return set;
+              });
+            }
+            return skillNamesPromise;
+          },
+        };
+      });
+      agentBaseIndexCache.set(realBase, pending);
+    }
+    return pending;
+  }
+
+  // Scan all scopes in parallel, then record results in deterministic scope/entry order.
+  const scopeScanResults = await Promise.all(
+    scopes.map(async (scope) => {
+      // Agents with their own directory are scanned there, including links to shared skills.
+      const scopeReaders =
+        scope.agentTypes ??
+        agentFilter?.filter(
+          (agent) =>
+            (!scope.global || supportsGlobalInstall(agent)) &&
+            getAgentBaseDir(agent, scope.global, cwd) === scope.path
+        );
+      if (scopeReaders?.length === 0) return null;
+
+      const realScopePath = await resolveDirPath(scope.path);
+      const entries = await readResolvedDirEntries(realScopePath);
+      if (!entries) return null;
+
       const linkedSkillsDir =
         options.includeDetails &&
         (scope.agentTypes
           ? await linksToCanonicalDir(scope.path, getCanonicalSkillsDir(scope.global, cwd))
           : await hasDirectorySymlink(scope.path, scope.global ? homedir() : cwd));
 
-      for (const entry of entries) {
-        const skillDir = join(scope.path, entry.name);
-        if (!(await isDirEntryOrSymlinkToDir(entry, skillDir))) continue;
+      const entryResults = await Promise.all(
+        entries.map(async (entry) => {
+          const skillDir = join(scope.path, entry.name);
+          if (!(await isDirEntryOrSymlinkToDir(entry, skillDir))) return null;
 
-        const skillMdPath = join(skillDir, 'SKILL.md');
-
-        // Check if SKILL.md exists
-        try {
-          await stat(skillMdPath);
-        } catch {
-          options.onSkillDirectory?.(skillDir);
-          // SKILL.md doesn't exist, skip this directory
-          continue;
-        }
-
-        // Parse the skill
-        const skill = await parseSkillMd(skillMdPath, { includeInternal: true });
-        options.onSkillDirectory?.(skillDir, skill?.name);
-        if (!skill) {
-          continue;
-        }
-
-        const scopeKey = scope.global ? 'global' : 'project';
-        // If scanning an agent-specific directory, attribute directly to that agent
-        if (scope.agentTypes) {
-          await recordSkill(
-            skill,
-            skillDir,
-            scopeKey,
-            [scope.agentTypes[0]!],
-            scope.agentTypes,
-            entry.isSymbolicLink() || !!linkedSkillsDir
+          const skill = await loadSkillAtDir(
+            join(realScopePath, entry.name),
+            entry.isSymbolicLink()
           );
-          continue;
-        }
-
-        // For canonical directory, check which agents have this skill
-        const sanitizedSkillName = sanitizeName(skill.name);
-        const installedAgents: AgentType[] = [];
-        const canonicalReaders =
-          options.includeDetails && agentFilter
-            ? agentFilter.filter(
-                (agent) =>
-                  (!scope.global || agents[agent].globalSkillsDir !== undefined) &&
-                  getAgentBaseDir(agent, scope.global, cwd) === scope.path
-              )
-            : [];
-
-        for (const agentType of agentsToCheck) {
-          const agent = agents[agentType];
-
-          if (scope.global && agent.globalSkillsDir === undefined) {
-            continue;
+          if (!skill) {
+            return { skillDir, skill: null as Skill | null };
           }
 
-          const agentBase = getAgentBaseDir(agentType, scope.global, cwd);
-          let found = false;
+          if (scope.agentTypes) {
+            return {
+              skillDir,
+              skill,
+              installedAgents: [scope.agentTypes[0]!],
+              readers: scope.agentTypes,
+              symlinked: entry.isSymbolicLink() || !!linkedSkillsDir,
+            };
+          }
 
-          // Try exact directory name matches
+          // For canonical directory, check which agents have this skill
+          const sanitizedSkillName = sanitizeName(skill.name);
           const possibleNames = Array.from(
             new Set([
               entry.name,
@@ -1092,66 +1197,81 @@ export async function listInstalledSkills(
             ])
           );
 
-          for (const possibleName of possibleNames) {
-            const agentSkillDir = join(agentBase, possibleName);
-            if (!isPathSafe(agentBase, agentSkillDir)) continue;
+          const agentChecks = await Promise.all(
+            agentsToCheck.map(async (agentType) => {
+              const agent = agents[agentType];
+              if (scope.global && agent.globalSkillsDir === undefined) {
+                return null;
+              }
+              const agentBase = getAgentBaseDir(agentType, scope.global, cwd);
 
-            try {
-              await access(agentSkillDir);
-              found = true;
-              break;
-            } catch {
-              // Try next name
-            }
-          }
+              // Universal agents reading the exact canonical dir already have this skill.
+              if (agentBase === scope.path && isPathSafe(agentBase, skillDir)) {
+                return { agentType, readsCanonical: true };
+              }
 
-          // Fallback: scan all directories and check SKILL.md files
-          // Handles cases where directory names don't match (e.g., "git-review" vs "Git Review Before Commit")
-          if (!found) {
-            try {
-              const agentEntries = await readdir(agentBase, { withFileTypes: true });
-              for (const agentEntry of agentEntries) {
-                const candidateDir = join(agentBase, agentEntry.name);
-                if (!(await isDirEntryOrSymlinkToDir(agentEntry, candidateDir))) continue;
-                if (!isPathSafe(agentBase, candidateDir)) continue;
+              const index = await getAgentBaseIndex(agentBase);
+              if (!index) return null;
 
-                try {
-                  const candidateSkillMd = join(candidateDir, 'SKILL.md');
-                  await stat(candidateSkillMd);
-                  const candidateSkill = await parseSkillMd(candidateSkillMd, {
-                    includeInternal: true,
-                  });
-                  if (candidateSkill && candidateSkill.name === skill.name) {
-                    found = true;
-                    break;
-                  }
-                } catch {
-                  // Not a valid skill directory
+              let found = false;
+              for (const possibleName of possibleNames) {
+                if (await index.hasEntry(possibleName)) {
+                  found = true;
+                  break;
                 }
               }
-            } catch {
-              // Agent base directory doesn't exist
+
+              // Fallback: match against parsed SKILL.md names in agentBase (cached once per dir)
+              if (!found) {
+                const skillNames = await index.getSkillNames();
+                if (skillNames.has(skill.name)) {
+                  found = true;
+                }
+              }
+
+              return found ? { agentType, readsCanonical: agentBase === scope.path } : null;
+            })
+          );
+
+          const installedAgents: AgentType[] = [];
+          const canonicalReaders = scopeReaders ?? [];
+          for (const check of agentChecks) {
+            if (!check) continue;
+            installedAgents.push(check.agentType);
+            if (options.includeDetails && !agentFilter && check.readsCanonical) {
+              canonicalReaders.push(check.agentType);
             }
           }
 
-          if (found) {
-            installedAgents.push(agentType);
-            if (options.includeDetails && !agentFilter && agentBase === scope.path)
-              canonicalReaders.push(agentType);
-          }
-        }
+          return {
+            skillDir,
+            skill,
+            installedAgents,
+            readers: canonicalReaders,
+            symlinked: entry.isSymbolicLink() || !!linkedSkillsDir,
+          };
+        })
+      );
 
-        await recordSkill(
-          skill,
-          skillDir,
-          scopeKey,
-          installedAgents,
-          canonicalReaders,
-          entry.isSymbolicLink() || !!linkedSkillsDir
-        );
-      }
-    } catch {
-      // Directory doesn't exist, skip
+      return { scope, entryResults };
+    })
+  );
+
+  for (const scan of scopeScanResults) {
+    if (!scan) continue;
+    const scopeKey = scan.scope.global ? 'global' : 'project';
+    for (const item of scan.entryResults) {
+      if (!item) continue;
+      options.onSkillDirectory?.(item.skillDir, item.skill?.name);
+      if (!item.skill) continue;
+      await recordSkill(
+        item.skill,
+        item.skillDir,
+        scopeKey,
+        item.installedAgents!,
+        item.readers!,
+        item.symlinked!
+      );
     }
   }
 

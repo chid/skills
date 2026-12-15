@@ -2,9 +2,11 @@ import type {
   PackageArtifactSummary,
   PackageChannel,
   PackageFamily as PublicPackageFamily,
+  WorkflowPublication,
 } from "clawhub-schema";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { pluginOwnerHandle, resolveOfficialPluginId } from "./officialPluginId";
 import { toPublicPublisherWithOfficial } from "./officialPublishers";
 import { packageArtifactSummary } from "./packageArtifacts";
 import {
@@ -50,6 +52,7 @@ type PublicPackageDoc = {
   tags: Record<string, Id<"packageReleases">>;
   latestReleaseId?: Id<"packageReleases">;
   latestVersion?: string | null;
+  latestVersionPublication?: WorkflowPublication;
   categories?: string[];
   topics?: string[];
   compatibility?: Doc<"packages">["compatibility"];
@@ -62,6 +65,15 @@ type PublicPackageDoc = {
   createdAt: number;
   updatedAt: number;
 };
+
+// Only the recorded authentication actor identifies the publisher, never uploaded source metadata.
+function workflowPublication(
+  actor: Doc<"packageReleases">["publishActor"],
+): WorkflowPublication | undefined {
+  if (actor?.kind !== "github-actions") return undefined;
+  const { kind, repository, workflow, runId } = actor;
+  return { kind, repository, workflow, runId };
+}
 
 function normalizePublicPackageSourcePath(sourcePath: unknown) {
   if (typeof sourcePath !== "string") return undefined;
@@ -123,6 +135,9 @@ export function toPublicPackage(
     tags: pkg.tags,
     latestReleaseId: pkg.latestReleaseId,
     latestVersion,
+    latestVersionPublication: isPublishedPackageRelease(latestRelease, pkg._id)
+      ? workflowPublication(latestRelease.publishActor)
+      : undefined,
     categories: pkg.categories,
     topics: pkg.topics,
     compatibility: pkg.compatibility,
@@ -154,10 +169,12 @@ export function toPublicPackageRelease(release: Doc<"packageReleases">, family: 
   family = resolvePackageReleaseFamily(family, release);
   if (family === "claw") {
     const sourcePath = release.verification?.sourcePath ?? getReleaseSourcePath(release);
+    const publication = workflowPublication(release.publishActor);
     return {
       _id: release._id,
       packageId: release.packageId,
       version: release.version,
+      ...(publication ? { publication } : {}),
       changelog: release.changelog,
       summary: release.summary,
       icon: release.icon,
@@ -210,13 +227,13 @@ export function toPublicPluginRelease(release: Doc<"packageReleases">) {
     extractedTemplateManifest?: unknown;
   };
   const sourcePath = release.verification?.sourcePath ?? getReleaseSourcePath(release);
-  if (!release.verification || !sourcePath) return publicRelease;
+  const publication = workflowPublication(release.publishActor);
   return {
     ...publicRelease,
-    verification: {
-      ...release.verification,
-      sourcePath,
-    },
+    ...(publication ? { publication } : {}),
+    ...(release.verification && sourcePath
+      ? { verification: { ...release.verification, sourcePath } }
+      : {}),
   };
 }
 
@@ -305,7 +322,12 @@ export async function readPublishedPackageTags(
 
 export async function readPackageForViewer(
   ctx: QueryCtx,
-  args: { name: string; viewerUserId?: Id<"users">; includeTemplateDetail?: boolean },
+  args: {
+    name: string;
+    viewerUserId?: Id<"users">;
+    includeTemplateDetail?: boolean;
+    resolvePluginRef?: boolean;
+  },
 ) {
   const snapshot = await readPackageSnapshotForViewer(ctx, args);
   if (!snapshot) return null;
@@ -322,8 +344,19 @@ export async function readPackageForViewer(
       },
     };
   }
+  // A scoped listing can be viewed even when its former shortcut is revoked
+  // or ambiguous. Do not offer a command that selects a different distribution.
+  const unavailableShortcut =
+    args.resolvePluginRef &&
+    args.name.startsWith("@") &&
+    (pkg.family === "code-plugin" || pkg.family === "bundle-plugin") &&
+    (pkg.isOfficial || publicPackage.inheritsOfficial) &&
+    pkg.runtimeId &&
+    (await resolveOfficialPluginId(ctx, pkg.runtimeId))?.pkg._id !== pkg._id;
   return {
-    package: publicPackage,
+    package: unavailableShortcut
+      ? { ...publicPackage, barePluginIdAvailable: false as const }
+      : publicPackage,
     latestRelease: isPublishedPackageRelease(latestRelease)
       ? toPublicPackageRelease(latestRelease, pkg.family)
       : null,
@@ -331,11 +364,51 @@ export async function readPackageForViewer(
   };
 }
 
+// Only installation metadata accepts shortcuts. Release, archive, and write paths
+// always operate on the canonical package returned by this lookup.
+async function resolvePluginMetadata(
+  ctx: QueryCtx,
+  name: string,
+  viewerUserId?: Id<"users">,
+  templateDetail = false,
+) {
+  const normalized = normalizePackageName(name);
+  const scoped = /^@([^/]+)\/(.+)$/.exec(normalized);
+  // An explicit Template view keeps its own namespace. Otherwise the install
+  // selector has the same precedence as the web shortcut, even over a skill.
+  if (!scoped && !templateDetail) {
+    const official = await resolveOfficialPluginId(ctx, normalized);
+    if (official) return official.pkg;
+  }
+  const exact = await getReadablePackageByName(ctx, normalized, viewerUserId);
+  if (scoped) {
+    if (exact) return exact;
+    // A hidden scoped package must not route a request to another distribution.
+    const stored = await getPackageByNormalizedName(ctx, normalized);
+    if (stored && stored.softDeletedAt === undefined) return null;
+    const legacy = await getReadablePackageByName(ctx, scoped[2], viewerUserId);
+    if (!legacy || (legacy.family !== "code-plugin" && legacy.family !== "bundle-plugin"))
+      return null;
+    return normalizePublisherHandle(await pluginOwnerHandle(ctx, legacy)) === scoped[1]
+      ? legacy
+      : null;
+  }
+  if (exact && exact.family !== "code-plugin" && exact.family !== "bundle-plugin") return exact;
+  return templateDetail ? ((await resolveOfficialPluginId(ctx, normalized))?.pkg ?? null) : null;
+}
+
 export async function readPackageSnapshotForViewer(
   ctx: QueryCtx,
-  args: { name: string; viewerUserId?: Id<"users"> },
+  args: {
+    name: string;
+    viewerUserId?: Id<"users">;
+    resolvePluginRef?: boolean;
+    includeTemplateDetail?: boolean;
+  },
 ) {
-  const pkg = await getReadablePackageByName(ctx, args.name, args.viewerUserId);
+  const pkg = args.resolvePluginRef
+    ? await resolvePluginMetadata(ctx, args.name, args.viewerUserId, args.includeTemplateDetail)
+    : await getReadablePackageByName(ctx, args.name, args.viewerUserId);
   if (!pkg) return null;
   const latestRelease = pkg.latestReleaseId ? await ctx.db.get(pkg.latestReleaseId) : null;
   const publicPackage = toPublicPackage(pkg, latestRelease);

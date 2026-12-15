@@ -2,7 +2,26 @@
 
 ## Unreleased
 
+## 0.9.1 - 2026-12-12
+
+**Highlights:** Autoreview now respects GPT-6.3 Astra's effort and speed limits. Security fixes keep raw Codex events out of failure diagnostics and protect other callers' leases during cleanup.
+
+- Validate GPT-6.3 Astra review effort before preparation and use Standard instead of unsupported Ultrafast or Flex, without changing the GPT-6.2 Sol default.
+- Keep raw Codex events out of failure diagnostics and preserve structured errors behind long warnings. Thanks @igorzaika. (#424)
+- Require task-owned allocation evidence before lease cleanup; refusal messages may identify another caller's lease. Thanks @daniel-lxs. (#433)
+- Allow exact-branch cross-platform validation when a fork event does not start the normal checks.
+- Refresh pinned Node setup and CodeQL actions and Codex sandbox tooling while retaining the Python 3.10 optional-dependency floor.
+
+## 0.9.0 - 2026-12-09
+
+**Highlights:** Review committed SQL gzip changes, preserve Codex credential refreshes, and safely handle workspace-owned temporary storage.
+
+- Review bounded committed SQL gzip changes as decoded text with exact blob provenance, while retaining unsupported-mode and malformed-archive refusals. Thanks @r-wa. (#390)
 - Preserve Codex sign-ins and token refreshes during file-auth reviews by using a runtime symlink instead of a hard link; stop safely when symlinks are unavailable. Thanks @coygeek and @Kaspnov. (#408, #415)
+- Default Autoreview's Codex reviewer to GPT-6.2 Sol with a one-time GPT-6.1 Sol access retry; preserve explicitly selected models and permit the validated configured-provider retry for subscription model refusals. (#397)
+- Run Autoreview safely when inherited temporary storage is inside the reviewed workspace, using a private external review directory without changing the caller environment. Thanks @daniel-lxs. (#423)
+- Add a controlled capture-memory measurement and scanner-free acceptance contract for the streaming follow-up; current review buffering remains unchanged. (#217)
+
 
 ## 0.8.0 - 2026-12-05
 

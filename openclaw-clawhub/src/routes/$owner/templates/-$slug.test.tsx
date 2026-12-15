@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +7,8 @@ import type { LlmAnalysis } from "../../../components/securityAuditModel";
 import { TemplateDetailPage } from "../../../components/TemplateDetailPage";
 import type { PackageDetailResponse } from "../../../lib/packageApi";
 import { getTemplateManifestPath, parseTemplateDocument } from "../../../lib/templateDetail";
+
+vi.mock("../../../convex/client", () => ({ convexHttp: { query: async () => null } }));
 
 const mocks = vi.hoisted(() => ({
   fetchPackageDetail: vi.fn(),
@@ -29,7 +32,8 @@ vi.mock("../../../components/MarkdownPreview", async (importOriginal) => {
   };
 });
 
-import { loadPublisherTemplate, Route } from "./$slug";
+import { loadPublisherTemplate } from "../../-templateDetail";
+import { Route } from "./$slug";
 
 function expectNoTemplateInstallAction() {
   expect(screen.queryByRole("link", { name: "Install in OpenClaw" })).toBeNull();
@@ -121,6 +125,35 @@ describe("publisher Template detail route loader", () => {
     vi.clearAllMocks();
     mocks.fetchPackageVersion.mockResolvedValue(null);
     mocks.fetchPackageFile.mockResolvedValue("# Release Brief");
+  });
+
+  it("keeps hydrated manifest and workspace-file previews anonymous on the short route", async () => {
+    const { Route: shortcut } = await import("../../templates_/$slug");
+    const detail = packageDetail();
+    const inv = publicInventory();
+    mocks.fetchPackageDetail.mockResolvedValue({ ...detail, templateInventory: inv });
+    mocks.fetchPackageFile.mockResolvedValue("# Public workspace document");
+    const data = await loadPublisherTemplate({ owner: "maker", slug: "release-brief" });
+    vi.spyOn(shortcut, "useLoaderData").mockReturnValue(data);
+    const Page = shortcut.options.component!;
+    render(<Page />);
+    await waitFor(() =>
+      expect(mocks.fetchPackageFile).toHaveBeenCalledWith(
+        detail.package!.name,
+        inv.manifestPath,
+        inv.version,
+        "anonymous",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "review-notes" }));
+    await waitFor(() =>
+      expect(mocks.fetchPackageFile).toHaveBeenCalledWith(
+        detail.package!.name,
+        "workspace/skills/review-notes/SKILL.md",
+        inv.version,
+        "anonymous",
+      ),
+    );
   });
 
   it("returns exact, digest-bound inventory without reading preview bytes", async () => {
@@ -526,6 +559,24 @@ describe("Template detail composition and interactions", () => {
     },
   );
 
+  it("identifies the workflow that published the latest Template version", () => {
+    const detail = packageDetail();
+    detail.package!.latestVersionPublication = {
+      kind: "github-actions",
+      repository: "maker/workflows",
+      workflow: "publish.yml",
+      runId: "42",
+    };
+    render(
+      <TemplateDetailPage detail={detail} contents={templateContents} fallbackOwner="maker" />,
+    );
+    expect(
+      screen
+        .getByRole("link", { name: "View publish.yml run for v0.1.0 in maker/workflows" })
+        .getAttribute("href"),
+    ).toBe("https://github.com/maker/workflows/actions/runs/42");
+  });
+
   it("renders title, summary and personality without browsing files when the archive exceeds inventory capacity", async () => {
     const ordinary = packageDetail();
     ordinary.package!.scanStatus = "clean";
@@ -682,6 +733,28 @@ describe("Template detail composition and interactions", () => {
         (chip) => chip.textContent,
       ).join(" · ") || undefined,
     ).toBe(shown);
+  });
+
+  it("keeps category labels on one line in the metadata sidebar", () => {
+    const sheet = document.createElement("style");
+    sheet.textContent = readFileSync("src/components/template-catalog-detail.css", "utf8");
+    document.head.append(sheet);
+    try {
+      renderTemplate({ categories: ["productivity", "people"] });
+
+      const chip = document.querySelector(".template-catalog-category")!;
+      expect(chip.closest(".catalog-detail__fact")?.className).toContain(
+        "catalog-detail__fact--wide",
+      );
+      expect(getComputedStyle(chip).whiteSpace).toBe("nowrap");
+      expect(getComputedStyle(chip).maxWidth).toBe("100%");
+      // The label, not the chip, is what gets cut off when it cannot fit.
+      const label = getComputedStyle(within(chip as HTMLElement).getByText("Productivity"));
+      expect(label.overflow).toBe("hidden");
+      expect(label.textOverflow).toBe("ellipsis");
+    } finally {
+      sheet.remove();
+    }
   });
 
   it.each([

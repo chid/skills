@@ -11,6 +11,7 @@ import { buildPluginSecurityAuditHref } from "../lib/pluginRoutes";
 import { GitHubIcon } from "./BrandIcons";
 import { CatalogDetailFact, useCatalogDateFormatter } from "./CatalogDetailLayout";
 import { DetailSecuritySummary, DetailSecuritySummaryLabel } from "./DetailSecuritySummary";
+import { WorkflowPublicationFact } from "./WorkflowPublicationFact";
 
 function repositoryLink(raw: string | undefined) {
   if (!raw) return null;
@@ -110,8 +111,11 @@ export function PluginCatalogRail({
       {pkg.stats ? (
         <CatalogDetailFact label="Downloads">{compactCount(pkg.stats.downloads)}</CatalogDetailFact>
       ) : null}
+      <WorkflowPublicationFact version={release?.version} publication={release?.publication} />
       {categories.length ? (
-        <CatalogDetailFact label="Categories">
+        // Full row like Topics: half of the 248px sidebar is narrower than labels such as
+        // "Documents & files", which used to wrap inside their fixed-height chip.
+        <CatalogDetailFact label="Categories" wide>
           <span className="plugin-catalog-chips" aria-label="Categories">
             {categories.map((category) => (
               <a
@@ -119,7 +123,7 @@ export function PluginCatalogRail({
                 href={buildPluginCategoryBrowseHref(category)}
                 aria-label={`View ${category.label} plugins`}
               >
-                {category.label}
+                <span>{category.label}</span>
               </a>
             ))}
           </span>
@@ -139,7 +143,7 @@ export function PluginCatalogRail({
                 href={buildPluginTopicBrowseHref(topic)}
                 aria-label={`View plugins tagged ${formatCatalogTopicLabel(topic)}`}
               >
-                {formatCatalogTopicLabel(topic)}
+                <span>{formatCatalogTopicLabel(topic)}</span>
               </a>
             ))}
             {onEditTopics ? (

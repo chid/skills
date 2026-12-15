@@ -32,7 +32,7 @@ describe("package publish workflow", () => {
     expect(workflow).toContain('write_output(fh, "inspect_subdir", inspect_subdir)');
     expect(workflow).toContain("package validate");
     expect(workflow).toContain(
-      "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0",
+      "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0",
     );
     expect(workflow).toContain("node-version: 24.22.1");
     expect(workflow).toContain(
@@ -449,7 +449,7 @@ describe("package publish workflow", () => {
     expect(result.stdout).toContain("# fail 0");
   });
 
-  it("forwards optional catalog metadata and changelog inputs", () => {
+  it("forwards optional identity, catalog metadata, and changelog inputs", () => {
     const workflowText = readFileSync(resolve(".github/workflows/package-publish.yml"), "utf8");
     const workflow = parseYaml(workflowText) as {
       on?: {
@@ -468,12 +468,13 @@ describe("package publish workflow", () => {
       (step) => step.name === "Resolve publish command",
     );
 
-    for (const name of ["changelog", "categories", "topics"]) {
+    for (const name of ["name", "display_name", "changelog", "categories", "topics"]) {
+      const flag = `--${name.replaceAll("_", "-")}`;
       const envName = `INPUT_${name.toUpperCase()}`;
       expect(inputs?.[name]).toMatchObject({ required: false, type: "string" });
       expect(resolveStep?.env?.[envName]).toBe(`\${{ inputs.${name} }}`);
       expect(resolveStep?.run).toContain(`${name} = os.environ["${envName}"].strip()`);
-      expect(resolveStep?.run).toContain(`if ${name}:\n    cmd += ["--${name}", ${name}]`);
+      expect(resolveStep?.run).toContain(`if ${name}:\n    cmd += ["${flag}", ${name}]`);
     }
 
     for (const name of ["categories", "topics"]) {

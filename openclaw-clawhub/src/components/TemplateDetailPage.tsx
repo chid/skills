@@ -3,12 +3,11 @@ import {
   getTemplateCategoryLabel,
   resolveDeclaredTemplateCategory,
 } from "clawhub-schema/catalogMetadata";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { hasOfficialBadge } from "../lib/badges";
 import { formatCompactStat } from "../lib/numberFormat";
 import { buildPublisherProfileHref } from "../lib/ownerRoute";
 import {
-  fetchPackageFile,
   getPackageArtifactDownloadPath,
   getPackageDownloadPath,
   type PackageDetailResponse,
@@ -19,6 +18,7 @@ import {
   workspaceContentsFromDestinations,
 } from "../lib/templateDetail";
 import type { TemplateDisplayInventory } from "../lib/templateDisplayInventory";
+import { TemplateFileReader } from "../lib/templateFileReader";
 import {
   buildTemplateInstallRef,
   buildTemplateSecurityAuditHref,
@@ -37,6 +37,7 @@ import type { LlmAnalysis } from "./securityAuditModel";
 import { formatOpenClawPrompt } from "./skillDetailUtils";
 import { InstallCommandCard } from "./SkillInstallSurface";
 import { TemplatePersonality, TemplateReleaseInventory } from "./TemplateReleaseInventory";
+import { WorkflowPublicationFact } from "./WorkflowPublicationFact";
 import "./template-catalog-detail.css";
 import "./template-detail.css";
 
@@ -56,6 +57,7 @@ export function TemplateDetailPage({
   pendingNotice?: ReactNode;
 }) {
   const pkg = detail.package!;
+  const readFile = useContext(TemplateFileReader);
   const [documentResult, setDocumentResult] = useState<{
     contents: string | null;
     failed?: boolean;
@@ -66,7 +68,7 @@ export function TemplateDetailPage({
   useEffect(() => {
     if (!version || !manifestPath) return undefined;
     let active = true;
-    void fetchPackageFile(pkg.name, manifestPath, version).then(
+    void readFile(pkg.name, manifestPath, version).then(
       (raw) => {
         if (active) setDocumentResult({ contents: raw });
       },
@@ -77,7 +79,7 @@ export function TemplateDetailPage({
     return () => {
       active = false;
     };
-  }, [pkg.name, manifestPath, version, documentAttempt]);
+  }, [readFile, pkg.name, manifestPath, version, documentAttempt]);
   const documentLoading = Boolean(display) && !documentResult;
   const contents = display ? (documentResult?.contents ?? null) : suppliedContents;
   const { markdown, manifest } = useMemo(() => parseTemplateDocument(contents), [contents]);
@@ -167,23 +169,27 @@ export function TemplateDetailPage({
     manifest?.workspace?.files?.find((file) => file.path === "SOUL.md")?.source;
   // The manifest body is the implicit SOUL unless a workspace mapping overrides it.
   const soulPath = explicitSoul && explicitSoul !== "CLAW.md#body" ? explicitSoul : null;
-  const [explicitSoulText, setExplicitSoulText] = useState<string | null>(null);
+  const [soulResult, setSoulResult] = useState<{
+    contents: string | null;
+    failed?: boolean;
+  }>();
+  const [soulAttempt, setSoulAttempt] = useState(0);
   useEffect(() => {
     if (!soulPath || !pkg.latestVersion || !supportedManifest) return undefined;
     let active = true;
-    void fetchPackageFile(pkg.name, soulPath, pkg.latestVersion).then(
+    void readFile(pkg.name, soulPath, pkg.latestVersion).then(
       (text) => {
-        if (active) setExplicitSoulText(text);
+        if (active) setSoulResult({ contents: text });
       },
       () => {
-        if (active) setExplicitSoulText(null);
+        if (active) setSoulResult({ contents: null, failed: true });
       },
     );
     return () => {
       active = false;
     };
-  }, [soulPath, pkg.name, pkg.latestVersion, supportedManifest]);
-  const soul = supportedManifest ? (soulPath ? explicitSoulText : markdown) : null;
+  }, [readFile, soulPath, pkg.name, pkg.latestVersion, supportedManifest, soulAttempt]);
+  const soul = supportedManifest ? (soulPath ? soulResult?.contents : markdown) : null;
   const releaseDate = (value: number) => (
     <time dateTime={new Date(value).toISOString()}>
       {new Intl.DateTimeFormat("en-US", {
@@ -244,11 +250,15 @@ export function TemplateDetailPage({
                   {formatCompactStat(pkg.stats.downloads)}
                 </CatalogDetailFact>
               )}
+              <WorkflowPublicationFact
+                version={pkg.latestVersion}
+                publication={pkg.latestVersionPublication}
+              />
               {categories.length > 0 && (
-                <CatalogDetailFact label="Categories">
+                <CatalogDetailFact label="Categories" wide>
                   {categories.map((category) => (
                     <span key={category} className="template-catalog-category">
-                      {category}
+                      <span>{category}</span>
                     </span>
                   ))}
                 </CatalogDetailFact>
@@ -289,7 +299,35 @@ export function TemplateDetailPage({
           manifest={supportedManifest ? manifest : null}
           dependencies={display || supportedManifest ? (inventory ?? []) : []}
           workspace={display || supportedManifest ? workspaceContents : null}
-          personality={soul?.trim() ? <TemplatePersonality markdown={soul} /> : null}
+          personality={
+            soul?.trim() ? (
+              <TemplatePersonality markdown={soul} />
+            ) : supportedManifest && soulPath && (!soulResult || soulResult.failed) ? (
+              <section className="template-catalog-personality" aria-label="Personality">
+                <div className="template-catalog-label">
+                  <h2>Personality</h2>
+                </div>
+                <p role={soulResult?.failed ? "alert" : "status"}>
+                  {soulResult?.failed ? (
+                    <>
+                      Could not load Template personality.{" "}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSoulResult(undefined);
+                          setSoulAttempt((n) => n + 1);
+                        }}
+                      >
+                        Try again
+                      </button>
+                    </>
+                  ) : (
+                    "Loading Template personality…"
+                  )}
+                </p>
+              </section>
+            ) : null
+          }
         />
       </CatalogDetailLayout>
     </main>

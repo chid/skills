@@ -138,7 +138,9 @@ and `-`), or when two skills would end up with the same name
 
 Every function accepts `config`, a `SkillsConfig` object of shared settings.
 Options passed to a call take precedence over `config`, which takes
-precedence over the defaults.
+precedence over the defaults. For `exclude`, `installSkills()` unions
+`config.exclude` and `options.exclude` (preserving order and deduplicating),
+filtering matching skill names and globs even when named in `skills`.
 
 ```ts
 import { installSkills, loadConfig, type SkillsConfig } from 'skills';
@@ -151,8 +153,11 @@ const config: SkillsConfig = {
   audit: { enabled: true, exclude: ['acme-org/internal-skills'] }, // or boolean
   fullDepth: false,
   includeInternal: false,
+  exclude: ['legacy-*'], // skill names or glob patterns to skip on install
   duplicates: 'first', // 'first' | 'error'
   symlinks: 'follow', // 'follow' | 'reject'
+  git: { submodules: 'same-host' }, // 'same-host' | 'all' (global-only in YAML config)
+  wellKnown: { maxIndexSize: '1MiB' }, // size string or positive integer bytes, up to 64MiB
   telemetry: true,
   agents: {
     include: ['claude-code', 'cursor'], // only these may be targeted
@@ -256,7 +261,9 @@ so handle unknown codes generically.
 `SKILL.md` was not discovered) and `SKILLS_BROKEN_SYMLINK`,
 `SKILLS_SYMLINK_OUTSIDE_SKILL`, `SKILLS_SYMLINK_CYCLE` (an unsafe symlink
 inside a skill was not copied). Their `data.path` is the file concerned, which
-may be inside a temporary clone.
+may be inside a temporary clone. `SKILLS_SUBMODULE_OTHER_HOST` reports a Git
+submodule on another host than the cloned repository that was not cloned; its
+`data.url` is the submodule URL.
 
 ## Stability
 

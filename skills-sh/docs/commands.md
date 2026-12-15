@@ -83,9 +83,20 @@ For GitHub tree lookups, `skills` first tries the API anonymously, then an expli
 | `-y, --yes`               | Skip all confirmation prompts                                                                                                                               |
 | `--all`                   | Install all skills to all agents without prompts                                                                                                            |
 | `-q, --quiet`             | Suppress informational output                                                                                                                               |
+| `--exclude <skills...>`   | Skip skill names or glob patterns, even when selected by `--skill` or `--all`                                                                               |
 | `--bypass-audit`          | Skip skills.sh security audit checks                                                                                                                        |
 | `--gitignore`             | Add project-scoped installed skill paths to `.gitignore` (skips target folders already ignored)                                                             |
 | `--no-gitignore`          | Do not modify `.gitignore` (overrides `gitignore: always` in config)                                                                                        |
+
+`--exclude` accepts comma-separated entries and can be repeated. Use
+`--exclude 'draft-one\,two'` to skip the literal name `draft-one,two`.
+Both `--skill` and `--exclude` use Node's glob syntax. To match a comma inside a
+glob alternative, use a quoted extglob such as `'draft-@(one,two|three)'`, which
+matches `draft-one,two` and `draft-three`. You can also set persistent exclusions
+with `exclude` in `skills.config.yaml` or `~/.config/skills/config.yaml`; CLI
+`--exclude` patterns are unioned with configured `exclude` patterns (while local
+config overrides global config per key). Pass `--no-config` to ignore config
+exclusions for a single run.
 
 ### Examples
 
@@ -113,6 +124,9 @@ npx skills add vercel-labs/agent-skills --all
 
 # Install all skills to specific agents
 npx skills add vercel-labs/agent-skills --skill '*' -a claude-code
+
+# Install all skills except those whose names start with legacy-
+npx skills add owner/repo --skill '*' --exclude 'legacy-*'
 
 # Install specific skills to all agents
 npx skills add vercel-labs/agent-skills --agent '*' --skill frontend-design
@@ -214,7 +228,7 @@ link to the repository diff between the installed and upstream revisions. This a
 
 It also reports project skills whose installed files differ from the content hash in
 `skills-lock.json` (`has local changes`). It exits with code 1 when any skill has an
-update or local changes, so it can gate CI.
+update or local changes, or when a source cannot be checked, so it can gate CI.
 
 ## `skills update`
 
@@ -298,7 +312,7 @@ npx skills remove frontend-design web-design-guidelines
 npx skills remove --global web-design-guidelines
 
 # Remove from specific agents only
-npx skills remove --agent claude-code cursor my-skill
+npx skills remove my-skill --agent claude-code cursor
 
 # Remove all lock-tracked skills without confirmation
 npx skills remove --all
@@ -502,7 +516,7 @@ View, edit, and validate local (`./skills.config.yaml`) and global (`$XDG_CONFIG
 
 Precedence is: `CLI flags > Env vars > Local config > Global config > Defaults`.
 
-Write/edit subcommands target local `./skills.config.yaml` by default; pass `-g` / `--global` to target the global config (mirroring `git config`). Global-only keys (`scope`, `telemetry`, `audit`) are ignored with a warning if placed in local config.
+Write/edit subcommands target local `./skills.config.yaml` by default; pass `-g` / `--global` to target the global config (mirroring `git config`). Global-only keys (`scope`, `telemetry`, `audit`, `git`) are ignored with a warning if placed in local config.
 
 ```bash
 # Show effective merged config with source origin (local / global / env / default)
@@ -516,9 +530,12 @@ npx skills config get agents.default
 # Write or remove keys (preserves YAML comments)
 npx skills config set mode copy
 npx skills config set -g scope global
+npx skills config set -g git.submodules all
 npx skills config set gitignore always
+npx skills config set exclude 'legacy-*' experimental
 npx skills config set -g audit.exclude acme-org/internal-skills
 npx skills config set agents.default claude-code codex
+npx skills config set wellKnown.maxIndexSize 8MiB
 npx skills config unset mode
 
 # Create a starter file, open in $VISUAL/$EDITOR, print paths, or validate strictly

@@ -168,6 +168,10 @@ checks, so npm can refresh stale version lists when dependencies change. Both us
 and saves `~/.npm` keyed by `bun.lock` and `convex.json`. Action execution limits
 are not raised.
 
+Anonymous write-method permission checks run against the candidate’s local HTTP
+handlers in the unit gate, not production resources. The same 401/body assertions
+remain mandatory; authenticated live lifecycle checks remain opt-in.
+
 The full `bun run test:e2e` suite includes token-backed CLI flows. Keep that for
 local or secret-backed validation; PR CI should not require a developer auth
 token or a local global ClawHub config.
@@ -216,10 +220,11 @@ Production-only checks stay in the manual deploy workflow:
 - `bun run test:e2e:prod-http`
 - production Playwright smoke tests
 
-The default backend deploy remains fail-closed when external-skill rollouts are active. Maintainers
-can explicitly select the backend-only pause/deploy/restore path with
-`active_rollout_deploy_confirm=pause-and-restore-active-rollouts`; the workflow restores the exact
-prior modes under `always()` and verifies the restored public capability modes before smoke.
+The `deploy-production` queue serializes production deploys with the entire skills.sh sync job.
+Ordinary `full` and `backend` deploys preserve the skills.sh mode and public capabilities.
+Active GitHub Skill Sync still requires backend-only maintenance. Maintainers can also request
+maintenance for skills.sh with `active_rollout_deploy_confirm=pause-and-restore-active-rollouts`;
+the workflow pauses active modes and restores and verifies them under `always()` before smoke.
 
 Successful `full` and `frontend` production deploys create two annotated Git
 tags:

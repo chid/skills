@@ -1,3 +1,4 @@
+import "clawhub-schema/arkConfig";
 import { type } from "arktype";
 import type { TemplateDependencyInventory, TemplateManifest } from "clawhub-schema";
 import { useQuery } from "convex/react";
@@ -10,17 +11,19 @@ import {
   Sparkles,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api } from "../../convex/_generated/api";
 import { sha256Hex } from "../../convex/lib/hash";
-import { fetchPackageFile } from "../lib/packageApi";
+import type { fetchPackageFile } from "../lib/packageApi";
 import { buildPluginDetailHref, parseScopedPackageName } from "../lib/pluginRoutes";
 import { publicApiUrl } from "../lib/publicApiUrl";
 import type { TemplateWorkspaceContents } from "../lib/templateDetail";
 import type { TemplateDisplayInventory } from "../lib/templateDisplayInventory";
+import { TemplateFileReader } from "../lib/templateFileReader";
 import { CatalogPreviewContent } from "./CatalogPreviewContent";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { stripFrontmatter } from "./skillDetailUtils";
+import { TemplateDependencyIdentity } from "./TemplateDependencyIdentity";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "./ui/dialog";
 
 export function TemplatePersonality({ markdown }: { markdown: string }) {
@@ -61,6 +64,9 @@ export function TemplatePersonality({ markdown }: { markdown: string }) {
           className="template-catalog-well-body"
           data-expanded={expanded}
           data-overflowing={overflowing}
+          onFocusCapture={() => {
+            if (overflowing) setExpanded(true);
+          }}
         >
           <MarkdownPreview className="template-catalog-document">{markdown}</MarkdownPreview>
         </div>
@@ -88,6 +94,7 @@ type Row = {
   key: string;
   name: string;
   description?: string;
+  catalogKind?: "skill" | "plugin";
   details: ReactNode;
   preview?: PreviewSource;
 };
@@ -100,8 +107,12 @@ const verifiedSource = type({
   artifact: { files: type({ path: "string", sha256: "string" }).array() },
 });
 
-async function readSkillDocument(source: PreviewSource, signal: AbortSignal) {
-  if ("package" in source) return fetchPackageFile(source.package, source.path, source.version);
+async function readSkillDocument(
+  source: PreviewSource,
+  signal: AbortSignal,
+  readFile: typeof fetchPackageFile,
+) {
+  if ("package" in source) return readFile(source.package, source.path, source.version);
   // Bare references lack a publisher pin. Never guess the Template's owner or use latest.
   const ref = /^@([a-z0-9][a-z0-9._-]*)\/([a-z0-9][a-z0-9._-]*)$/.exec(source.skill);
   if (!ref || !source.version.trim()) return null;
@@ -144,11 +155,12 @@ async function readSkillDocument(source: PreviewSource, signal: AbortSignal) {
 }
 
 function SkillDocument({ source }: { source: PreviewSource }) {
+  const readFile = useContext(TemplateFileReader);
   const [read, setRead] = useState<{ contents?: string | null; failed?: boolean }>({});
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
-    void readSkillDocument(source, controller.signal).then(
+    void readSkillDocument(source, controller.signal, readFile).then(
       (contents) => {
         if (!controller.signal.aborted) setRead({ contents });
       },
@@ -157,7 +169,7 @@ function SkillDocument({ source }: { source: PreviewSource }) {
       },
     );
     return () => controller.abort();
-  }, [source, attempt]);
+  }, [readFile, source, attempt]);
   if (read.failed)
     return (
       <p role="alert">
@@ -224,13 +236,19 @@ function CapabilitySection({
         {rows.map((row) => {
           const rowContent = (
             <>
-              <span className="template-catalog-row-icon">
-                <Icon aria-hidden="true" />
-              </span>
-              <span className="template-catalog-row-text">
-                <strong>{row.name}</strong>
-                {row.description && <span>{row.description}</span>}
-              </span>
+              {row.catalogKind ? (
+                <TemplateDependencyIdentity kind={row.catalogKind} packageRef={row.name} />
+              ) : (
+                <>
+                  <span className="template-catalog-row-icon">
+                    <Icon aria-hidden="true" />
+                  </span>
+                  <span className="template-catalog-row-text">
+                    <strong>{row.name}</strong>
+                    {row.description && <span>{row.description}</span>}
+                  </span>
+                </>
+              )}
               <ChevronRight className="template-catalog-chevron" aria-hidden="true" />
             </>
           );
@@ -317,6 +335,7 @@ export function TemplateReleaseInventory({
       .map((entry) => ({
         key: entry.source === "bundled" ? entry.path : entry.ref,
         name: entry.source === "bundled" ? entry.name || entry.path : entry.ref,
+        catalogKind: entry.source === "clawhub" ? kind : undefined,
         preview:
           kind !== "skill"
             ? undefined

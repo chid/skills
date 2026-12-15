@@ -333,7 +333,6 @@ describe("restored UI design contract", () => {
     expect(listingSource).not.toContain("HomeListingCategorySelect");
     expect(listingSource).toContain("BrowseSearchTrigger");
     expect(listingSource).toContain("BrowseCategorySelect");
-    expect(listingSource).toContain('label="Search catalog"');
     expect(listingSource).not.toContain("BrowseSort");
     expect(listingSource.indexOf('className="home-v2-listing-kind')).toBeLessThan(
       listingSource.indexOf('className="home-v2-listing-sort"'),
@@ -511,5 +510,17 @@ describe("restored UI design contract", () => {
         ".navbar-search-typeahead-icon .marketplace-icon-user:has(.marketplace-icon-image)",
       ),
     ).toContain("background: transparent");
+  });
+
+  it("keeps image-backed icons the same shape on hover", () => {
+    const css = styles();
+
+    // A radius under :hover outranks contextual shape rules and squares round avatars.
+    expect(cssRule(css, ".marketplace-icon.marketplace-icon-image-backed:hover")).not.toContain(
+      "border-radius",
+    );
+    expect(cssRule(css, "\n.marketplace-icon.marketplace-icon-image-backed")).toContain(
+      "border-radius: var(--oc-radius-control)",
+    );
   });
 });

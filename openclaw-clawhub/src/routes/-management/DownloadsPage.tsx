@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../../convex/_generated/api";
 import { Button } from "../../components/ui/button";
 import { Card } from "../../components/ui/card";
+import { InstallSourcesSection } from "./InstallSourcesSection";
 
 type DownloadSummary = {
   scope: "templates";
@@ -41,6 +42,7 @@ export function DownloadsPage() {
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [now, setNow] = useState(Date.now);
+  const [installSourcesReload, setInstallSourcesReload] = useState(0);
   const retryRead = useRef<(() => void) | null>(null);
   const refreshRevision = useRef(0);
   const retryButton = useRef<HTMLButtonElement>(null);
@@ -102,6 +104,8 @@ export function DownloadsPage() {
       const value = await requestRefresh({});
       refreshRevision.current++;
       applySummary(value);
+      // Install sources are live tallies, so a refresh only needs a fresh read.
+      setInstallSourcesReload((key) => key + 1);
     } catch {
       setRefreshError(
         "Could not refresh the download summary. The last available numbers are unchanged.",
@@ -134,7 +138,8 @@ export function DownloadsPage() {
     ready && value != null ? numbers.format(value) : "—";
 
   return (
-    <div className="flex flex-col gap-6">
+    // min-w-0 lets the plugin table scroll inside its card instead of widening the page.
+    <div className="flex min-w-0 flex-col gap-6">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1>Template downloads</h1>
@@ -198,14 +203,18 @@ export function DownloadsPage() {
       >
         <Card>
           <h2 className="text-sm text-muted-foreground">Past 24 hours</h2>
-          <p className="text-4xl font-semibold tabular-nums">{count(summary?.downloadsLast24h)}</p>
+          <p className="text-4xl font-semibold tabular-nums [overflow-wrap:anywhere]">
+            {count(summary?.downloadsLast24h)}
+          </p>
           <p className="text-sm text-muted-foreground">
             A rolling 24-hour window ending when the report began, not yesterday’s UTC total.
           </p>
         </Card>
         <Card>
           <h2 className="text-sm text-muted-foreground">Lifetime</h2>
-          <p className="text-4xl font-semibold tabular-nums">{count(summary?.downloadsAllTime)}</p>
+          <p className="text-4xl font-semibold tabular-nums [overflow-wrap:anywhere]">
+            {count(summary?.downloadsAllTime)}
+          </p>
           <p className="text-sm text-muted-foreground">
             Durable recorded totals, including events no longer retained.
           </p>
@@ -239,7 +248,7 @@ export function DownloadsPage() {
         ) : null}
         {stale ? (
           <p role="status">
-            This summary is older than 30 minutes.
+            The reporting window ended at least 30 minutes ago.
             {refreshDisabled ? null : " Request a refresh to update it."}
           </p>
         ) : null}
@@ -253,6 +262,7 @@ export function DownloadsPage() {
           Summaries update about every 15 minutes. Reads use a stored summary, not a live recount.
         </p>
       </Card>
+      <InstallSourcesSection reloadKey={installSourcesReload} />
       <section className="text-sm text-muted-foreground">
         <h2 className="text-base font-semibold">What these numbers mean</h2>
         <p>
@@ -260,12 +270,18 @@ export function DownloadsPage() {
           the same Template on the same UTC day count once.
         </p>
         <p>
-          Only public, undeleted Templates are included, not plugins or skills. Lifetime totals
-          reflect recorded history, not a historical backfill. Counting pauses can leave permanent
-          gaps.
+          Template totals include only public, undeleted Templates, not plugins or skills. Lifetime
+          totals reflect recorded history, not a historical backfill. Counting pauses can leave
+          permanent gaps.
         </p>
         {summary?.counterLagNote ? <p>{summary.counterLagNote}</p> : null}
         {summary?.consistencyNote ? <p>{summary.consistencyNote}</p> : null}
+        <p>
+          Install sources count a signed-in user or a signed-out IP address once per source per UTC
+          day. Downloading three different plugins from the welcome chat on one day counts as one
+          downloader and three plugin downloads. The report shows only totals; downloads made with
+          telemetry disabled are not included.
+        </p>
       </section>
     </div>
   );

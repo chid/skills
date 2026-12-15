@@ -1,9 +1,13 @@
-import { createFileRoute, notFound, redirect } from "@tanstack/react-router";
+import { createFileRoute, notFound, redirect, useRouter } from "@tanstack/react-router";
+import { AlertTriangle } from "lucide-react";
+import { EmptyState } from "../../../components/EmptyState";
 import { GenericNotFoundPage } from "../../../components/GenericNotFoundPage";
+import { Container } from "../../../components/layout/Container";
 import {
   isPublisherListingPath,
   PendingPackageListing,
 } from "../../../components/PendingPackageListing";
+import { isAmbiguousSkillSlugPackageApiError } from "../../../lib/packageApi";
 import {
   buildPluginDetailHref,
   packageNameFromPublisherPluginRoute,
@@ -34,10 +38,17 @@ async function loadPublisherPluginDetail(params: {
 
   // A different publisher's @openclaw/slug must not shadow this owner's unscoped plugin.
   const owner = normalizePublisherHandle(params.owner);
-  const unscopedData = await loadPluginDetail(
-    params.slug,
-    owner === "openclaw" ? undefined : [params.slug],
-  );
+  let unscopedData: PluginDetailLoaderData;
+  try {
+    unscopedData = await loadPluginDetail(
+      params.slug,
+      owner === "openclaw" ? undefined : [params.slug],
+    );
+  } catch (error) {
+    // Skills from several publishers share this bare slug, so it names no plugin of this owner.
+    if (isAmbiguousSkillSlugPackageApiError(error)) return scopedData;
+    throw error;
+  }
   if (unscopedData.rateLimited?.scope === "detail") return unscopedData;
   if (
     unscopedData.detail.package?.name &&
@@ -85,8 +96,27 @@ export const Route = createFileRoute("/$owner/plugins/$slug")({
     pluginDetailHead(loaderData?.detail.package?.name ?? packageNameFromParams(params), loaderData),
   pendingComponent: PluginDetailPending,
   notFoundComponent: PublisherPluginNotFound,
+  errorComponent: PluginDetailError,
   component: PublisherPluginDetailRoute,
 });
+
+function PluginDetailError() {
+  const router = useRouter();
+  return (
+    <main className="py-10">
+      <Container size="narrow">
+        <div role="alert">
+          <EmptyState
+            icon={AlertTriangle}
+            title="Could not load this plugin"
+            description="The registry could not return the plugin details. Please try again."
+            action={{ label: "Try again", onClick: () => void router.invalidate() }}
+          />
+        </div>
+      </Container>
+    </main>
+  );
+}
 
 function PublisherPluginNotFound({ data }: { data?: unknown }) {
   const params = Route.useParams();

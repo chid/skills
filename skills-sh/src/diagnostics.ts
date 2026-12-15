@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { defineDiagnostics, Diagnostic, type InferDiagnosticCodes } from 'nostics';
 import { ansiFormatter } from 'nostics/formatters/ansi';
+import { sanitizeMetadata } from './skills/sanitize.ts';
 import { pc } from './ui/color.ts';
 
 // An empty fix is omitted from the output.
@@ -44,7 +45,7 @@ const closestAgents = (name: string, valid: string[]) => {
 /**
  * Codes are `SKILLS_<WHAT_WENT_WRONG>` and permanent: never rename or reuse
  * one. Entries are grouped by area: command line, sources and skill selection,
- * download, archive, install, package.json "skills" field, Notion,
+ * download, archive, install, package.json, Notion,
  * `skills use`, internal. Groups that callers match as a whole get their own
  * catalog below, so `catalog.is(error)` checks the group.
  */
@@ -177,6 +178,11 @@ const baseDiagnostics = defineDiagnostics({
         `Well-known skills index at ${p.url} was rate limited (HTTP 429).`,
       fix: 'Wait for the rate limit to reset, then retry.',
     },
+    SKILLS_WELLKNOWN_INDEX_TOO_LARGE: {
+      why: (p: { url: string; maxSize: string }) =>
+        `Well-known skills index at ${p.url} is larger than the ${p.maxSize} limit.`,
+      fix: 'Set wellKnown.maxIndexSize to a larger value (for example `skills config set wellKnown.maxIndexSize 8MiB`).',
+    },
     SKILLS_WELLKNOWN_INDEX_NOT_FOUND: {
       why: 'No skills found at this URL. Make sure the server has a /.well-known/agent-skills/index.json or /.well-known/skills/index.json file.',
     },
@@ -224,7 +230,7 @@ const baseDiagnostics = defineDiagnostics({
       why: 'Archive missing root SKILL.md',
     },
     SKILLS_WELLKNOWN_ARCHIVE_UNSAFE_PATH: {
-      why: (p: { path: string }) => `Unsafe archive path: ${p.path}`,
+      why: (p: { path: string }) => `Unsafe archive path: ${sanitizeMetadata(p.path)}`,
     },
     SKILLS_WELLKNOWN_ARCHIVE_TOO_LARGE: {
       why: 'Archive exceeds maximum unpacked size',
@@ -254,11 +260,17 @@ const baseDiagnostics = defineDiagnostics({
         url: p.url,
       }),
     },
+    SKILLS_AUDIT_SKIPPED: {
+      why: (p: { source: string }) =>
+        `Skipped security assessments for ${p.source}: GitHub did not confirm it is public, often because of a rate limit`,
+      fix: 'Set GITHUB_TOKEN or run gh auth login so GitHub can confirm it',
+      data: (p: { source: string }) => ({ source: p.source }),
+    },
     SKILLS_CLEANUP_OUTSIDE_TEMP_DIR: {
       why: 'Attempted to clean up directory outside of temp directory',
     },
     SKILLS_BROKEN_SYMLINK: {
-      why: (p: { path: string }) => `Skipping broken symlink: ${p.path}`,
+      why: (p: { path: string }) => `Skipping broken symlink: ${sanitizeMetadata(p.path)}`,
       data: (p: { path: string }) => ({ path: p.path }),
     },
     SKILLS_LOCK_MISSING_SOURCE_URL: {
@@ -283,19 +295,30 @@ const baseDiagnostics = defineDiagnostics({
     },
     SKILLS_SYMLINK_OUTSIDE_SKILL: {
       why: (p: { path: string }) =>
-        `Skipping symlink that points outside the skill directory: ${p.path}`,
+        `Skipping symlink that points outside the skill directory: ${sanitizeMetadata(p.path)}`,
       data: (p: { path: string }) => ({ path: p.path }),
     },
 
     SKILLS_SYMLINK_CYCLE: {
-      why: (p: { path: string }) => `Skipping symlink that creates a directory cycle: ${p.path}`,
+      why: (p: { path: string }) =>
+        `Skipping symlink that creates a directory cycle: ${sanitizeMetadata(p.path)}`,
       data: (p: { path: string }) => ({ path: p.path }),
+    },
+    SKILLS_SUBMODULE_OTHER_HOST: {
+      why: (p: { url: string }) =>
+        `Skipping Git submodule on a different host than the repository: ${p.url}`,
+      fix: 'Run `skills config set -g git.submodules all` if you trust this repository',
+      data: (p: { url: string }) => ({ url: p.url }),
     },
     SKILLS_SKILL_MD_NOT_COPYABLE: {
       why: (p: { reason: string }) => `${p.reason}, so the installed skill would have no SKILL.md`,
       fix: 'Install from the folder that SKILL.md links to, or make SKILL.md a real file in the skill folder',
     },
 
+    SKILLS_INVALID_ROOT_PACKAGE_JSON: {
+      why: (p: { path: string; reason: string }) =>
+        `Cannot load ${sanitizeMetadata(p.path)}: ${sanitizeMetadata(p.reason)}`,
+    },
     SKILLS_PACKAGE_SKILLS_NOT_ARRAY: {
       why: 'package.json: "skills" must be an array',
     },
@@ -465,15 +488,14 @@ export const gitCloneDiagnostics = defineDiagnostics({
     },
     SKILLS_GIT_AUTH_FAILED: {
       why: (p: { url: string; sshUrl?: string; host: string }) =>
-        p.sshUrl
-          ? `Authentication failed for ${p.url}.\n` +
-            `  - For private repos, ensure you have access\n` +
-            `  - Retry with SSH: npx skills add ${p.sshUrl}\n` +
+        `Could not access ${p.url}.\n` +
+        `  - Check the repository URL. The repository may have been renamed or deleted.\n` +
+        `  - For private repos, ensure you have access\n` +
+        (p.sshUrl
+          ? `  - Retry with SSH: npx skills add ${p.sshUrl}\n` +
             `  - Check access with: gh auth status -h ${p.host} or ssh -T git@${p.host}`
-          : `Authentication failed for ${p.url}.\n` +
-            `  - For private repos, ensure you have access\n` +
-            `  - For SSH: Check your keys with 'ssh -T git@github.com'\n` +
-            `  - For HTTPS: Run 'gh auth login' or configure git credentials`,
+          : `  - For SSH: Check your keys with 'ssh -T git@github.com'\n` +
+            `  - For HTTPS: Run 'gh auth login' or configure git credentials`),
     },
     SKILLS_GIT_SAML_SSO_BLOCKED: {
       why: (p: { url: string; sshUrl: string; host: string }) =>
@@ -496,7 +518,7 @@ export const gitCloneDiagnostics = defineDiagnostics({
 export const rejectedArchiveDiagnostics = defineDiagnostics({
   codes: {
     SKILLS_ARCHIVE_UNSAFE_PATH: {
-      why: (p: { path: string }) => `Archive contains unsafe path: ${p.path}`,
+      why: (p: { path: string }) => `Archive contains unsafe path: ${sanitizeMetadata(p.path)}`,
     },
     SKILLS_ARCHIVE_ENCRYPTED_ENTRY: {
       why: 'Encrypted zip entries are not supported',

@@ -52,6 +52,7 @@ type SkillDetailPageProps = {
   slug: string;
   canonicalOwner?: string;
   redirectToCanonical?: boolean;
+  officialShortcut?: boolean;
   initialData?: SkillPageInitialData | null;
   mode?: "detail" | "settings";
   showPostPublishSuccess?: boolean;
@@ -161,6 +162,7 @@ export function SkillDetailPage({
   slug,
   canonicalOwner,
   redirectToCanonical,
+  officialShortcut = false,
   initialData,
   mode = "detail",
   showPostPublishSuccess = false,
@@ -169,7 +171,7 @@ export function SkillDetailPage({
   const navigate = useNavigate();
   const router = useRouter();
   const searchStr = useRouterState({ select: (state) => state.location.searchStr });
-  const { isAuthenticated, me } = useAuthStatus();
+  const { isAuthenticated, isLoading: isAuthLoading, me } = useAuthStatus();
   const { signIn } = useAuthActions();
   const initialResult = initialData?.result ?? undefined;
 
@@ -181,8 +183,16 @@ export function SkillDetailPage({
   const skillLookupArgs = liveLookupOwnerHandle
     ? { slug, ownerHandle: liveLookupOwnerHandle }
     : { slug };
-  const staffResult = useQuery(api.skills.getBySlugForStaff, isStaff ? skillLookupArgs : "skip");
-  const publicResult = useQuery(api.skills.getBySlug, !isStaff ? skillLookupArgs : "skip");
+  // Short catalog routes display their anonymous, ID-checked snapshot. Replacing it with a
+  // viewer lookup could show a pending submission or a different skill that reused the slug.
+  const staffResult = useQuery(
+    api.skills.getBySlugForStaff,
+    !officialShortcut && isStaff ? skillLookupArgs : "skip",
+  );
+  const publicResult = useQuery(
+    api.skills.getBySlug,
+    !officialShortcut && !isStaff ? skillLookupArgs : "skip",
+  );
   const liveResult = isStaff ? staffResult : publicResult;
   const result: SkillBySlugResult | undefined =
     liveResult === undefined ? initialResult : liveResult;
@@ -223,6 +233,8 @@ export function SkillDetailPage({
   const [reportError, setReportError] = useState<string | null>(null);
   const [isSubmittingReport, setIsSubmittingReport] = useState(false);
   const [hasClientPostPublishSearch, setHasClientPostPublishSearch] = useState(false);
+  const pendingStars = useRef(new Set<Id<"skills">>());
+  const [pendingStarIds, setPendingStarIds] = useState<ReadonlySet<Id<"skills">>>(new Set());
   const [optimisticStar, setOptimisticStar] = useState<{
     skillId: Id<"skills">;
     starred: boolean;
@@ -630,7 +642,10 @@ export function SkillDetailPage({
   };
 
   const handleToggleStar = async () => {
-    if (!skill) return;
+    if (!skill || pendingStars.current.has(skill._id)) return;
+    // Lock synchronously so repeated activation cannot undo the pending toggle.
+    pendingStars.current.add(skill._id);
+    setPendingStarIds(new Set(pendingStars.current));
     const operation = captureAnalyticsOperation();
     const activeStar = activeOptimisticStar;
     const baselineStarred = activeStar?.baselineStarred ?? Boolean(effectiveIsStarred);
@@ -670,6 +685,9 @@ export function SkillDetailPage({
       });
       console.error("Failed to toggle bookmark", error);
       toast.error(getUserFacingConvexError(error, "Unable to update bookmark. Please try again."));
+    } finally {
+      pendingStars.current.delete(skill._id);
+      setPendingStarIds(new Set(pendingStars.current));
     }
   };
 
@@ -726,6 +744,9 @@ export function SkillDetailPage({
     Boolean(onDismissPostPublish);
 
   if (mode === "settings") {
+    // Missing identity or publisher memberships are not a denial until their queries settle.
+    const isAccessPending =
+      isAuthLoading || Boolean(me && skill.ownerPublisherId && myPublishers === undefined);
     return (
       <main className="section detail-page-section skill-detail-page">
         <DetailPageShell className="skill-settings-page">
@@ -755,6 +776,8 @@ export function SkillDetailPage({
                   <SkillVersionComparison key={skill._id} skill={skill} />
                 ) : null}
               </>
+            ) : isAccessPending ? (
+              <Card role="status">Loading settings…</Card>
             ) : (
               <Card>
                 <h2 className="section-title text-[1.2rem] m-0">Settings unavailable</h2>
@@ -783,6 +806,7 @@ export function SkillDetailPage({
       isAuthenticated={isAuthenticated}
       isStaff={isStaff}
       isStarred={effectiveIsStarred}
+      isStarPending={pendingStarIds.has(skill._id)}
       onToggleStar={() => void handleToggleStar()}
       onOpenReport={openReportDialog}
       onRequireSignIn={requireSignIn}

@@ -25,6 +25,7 @@ export type {
   DetectAgentsResult,
   Diagnostic,
   DiagnosticCode,
+  GitConfig,
   GitignoreMode,
   InstalledSkillInfo,
   InstalledSkillTarget,
@@ -54,4 +55,5 @@ export type {
   SourceInfo,
   SourceType,
   WarningHandler,
+  WellKnownConfig,
 } from './api/types.ts';
